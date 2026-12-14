@@ -1640,7 +1640,11 @@ class City:
             pygame.image.save(depth, dcache)
             with open(cache.replace(".png", "-vents.json"), "w") as f:
                 json.dump(r.emitters, f)
-        self.depth = pygame.surfarray.array_red(depth)   # indexed [x, y]
+        import numpy as np
+        # (tobytes + frombuffer is ~50x faster than surfarray.array_red/array3d here)
+        W, H = depth.get_size()
+        self.depth = np.frombuffer(pygame.image.tobytes(depth, "RGB"), np.uint8) \
+            .reshape(H, W, 3)[:, :, 0].T                    # indexed [x, y]
         try:
             with open(cache.replace(".png", "-vents.json")) as f:
                 vents = json.load(f)
@@ -1656,9 +1660,11 @@ class City:
             if 0 <= sx < self.depth.shape[0] and 0 <= sy < self.depth.shape[1] and self.depth[sx, sy] <= lim:
                 self.vents.append((sx, sy, (sx * 7 + sy * 13) % 100 / 100.0))
         self._lights = None
-        rgb = pygame.surfarray.array3d(self.surface).astype("int16")
-        self.watermask = (rgb[..., 2] > rgb[..., 0] + 50) & (rgb[..., 2] > rgb[..., 1] + 20)
-        del rgb
+        rgb = np.frombuffer(pygame.image.tobytes(self.surface, "RGB"), np.uint8) \
+            .reshape(H, W, 3).transpose(1, 0, 2)            # [x, y, c]
+        r, g, b = (rgb[..., i].astype(np.int16) for i in range(3))
+        self.watermask = (b > r + 50) & (b > g + 20)
+        del rgb, r, g, b
         if pygame.display.get_surface() is not None:
             self.surface = self.surface.convert()
         n = self.n
@@ -1669,6 +1675,10 @@ class City:
                            if all(self.is_water(x + dx, y + dy) for dx in (-2, 0, 2) for dy in (-2, 0, 2))]
         self.ferries = self.data.get("ferries", [])
         self.water_set = set(self.water)
+        import numpy as np
+        pts = [self.proj(x + 0.5, y + 0.5, WATER_Z) for x, y in self.water]
+        self.water_sx = np.array([p[0] for p in pts], dtype=np.float32)
+        self.water_sy = np.array([p[1] for p in pts], dtype=np.float32)
         open_set = set(self.open_water)
         self.canal_water = [t for t in self.water
                             if t not in open_set and sum((t[0] + dx, t[1] + dy) in self.water_set
@@ -2524,10 +2534,14 @@ class Saver:
 
         # water sparkle
         t = now * 0.8
-        for (x, y) in self.city.water:
-            sx, sy = p(x + 0.5, y + 0.5, WATER_Z)
-            if not self.visible(sx, sy, 20):
-                continue
+        c = self.city
+        wsx, wsy = c.water_sx, c.water_sy
+        on = ((wsx > ix - 20) & (wsx < ix + self.vw + 20) &
+              (wsy > iy - 20) & (wsy < iy + self.vh + 20)).nonzero()[0]
+        water = c.water
+        for i in on:
+            x, y = water[i]
+            sx, sy = float(wsx[i]), float(wsy[i])
             ph = math.sin(t + (x * 12.9898 + y * 78.233)) * 0.5 + 0.5
             lim = x + y + 1
             if ph > 0.82:
