@@ -1872,7 +1872,9 @@ def make_cloud(rng):
     body, under, hi = (246, 247, 250, 245), (212, 220, 234, 245), (255, 255, 255, 250)
     for cx, cy, r in puffs:
         pygame.draw.circle(surf, body, (int(cx), int(cy)), int(r))
-    pygame.draw.rect(surf, body, (pad + int(w * 0.1), base - int(h * 0.3), int(w * 0.8), int(h * 0.3)))
+    # rounded base (an ellipse cut flat at the bottom) instead of a box, so the
+    # ends taper into the puffs rather than sticking out as a block
+    pygame.draw.ellipse(surf, body, (pad + int(w * 0.08), base - int(h * 0.42), int(w * 0.84), int(h * 0.62)))
     for cx, cy, r in puffs:      # small highlight on each puff, upper-left
         pygame.draw.circle(surf, hi, (int(cx - r * 0.35), int(cy - r * 0.4)), max(1, int(r * 0.35)))
     surf.fill((0, 0, 0, 0), (0, base, surf.get_width(), surf.get_height()))
