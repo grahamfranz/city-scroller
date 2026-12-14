@@ -37,7 +37,7 @@ import pygame  # noqa: E402
 
 DATA_DIR = os.path.expanduser("~/.local/share/city-scroller/cities")
 CACHE_DIR = os.path.expanduser("~/.cache/city-scroller")
-RENDER_VERSION = 14
+RENDER_VERSION = 15
 
 TW, TH = 32, 16          # tile diamond size in base pixels
 HW, HH = TW // 2, TH // 2
@@ -689,21 +689,19 @@ class CityRenderer:
     def bridge_ribbon(self, s, x, y):
         """Raised deck following the real street line, clipped to this tile."""
         p = self.p
-        z = BRIDGE_Z
+        z = 0           # street level: cars drive on it, no step at either end
         box = (x - 0.001, y - 0.001, x + 1.001, y + 1.001)
         roads = [(rc, pc) for a, b, w, rc in self.seg_index.get((x, y), ())
                  for pc in clip_box([a, b], *box)]
         rails = [pc for a, b in self.rail_index.get((x, y), ()) for pc in clip_box([a, b], *box)]
         if not roads and not rails:
             return
-        # support pillar
-        cx, cy = p(x + 0.5, y + 0.5, WATER_Z)
-        s.fill((96, 92, 86), (int(cx) - 2, int(cy) - (z - WATER_Z), 4, z - WATER_Z))
         deck = (120, 116, 110)
-        for rc, pc in roads:
-            self.ribbon(s, pc, ROAD_W[rc] + 0.14, shade(deck, 0.6), z - 2, caps=False)
-        for pc in rails:
-            self.ribbon(s, pc, 0.24, shade(deck, 0.6), z - 2, caps=False)
+        for zz in range(WATER_Z, z):    # solid side face down to the water
+            for rc, pc in roads:
+                self.ribbon(s, pc, ROAD_W[rc] + 0.14, shade(deck, 0.55), zz, caps=False)
+            for pc in rails:
+                self.ribbon(s, pc, 0.24, shade(deck, 0.55), zz, caps=False)
         for rc, pc in roads:
             self.ribbon(s, pc, ROAD_W[rc] + 0.14, deck, z, caps=False)
         for pc in rails:
@@ -1543,6 +1541,9 @@ class City:
             pygame.image.save(self.surface, cache)
             pygame.image.save(depth, dcache)
         self.depth = pygame.surfarray.array_red(depth)   # indexed [x, y]
+        rgb = pygame.surfarray.array3d(self.surface).astype("int16")
+        self.watermask = (rgb[..., 2] > rgb[..., 0] + 50) & (rgb[..., 2] > rgb[..., 1] + 20)
+        del rgb
         if pygame.display.get_surface() is not None:
             self.surface = self.surface.convert()
         n = self.n
@@ -2020,6 +2021,13 @@ class Saver:
         for m in self.cars + self.trains + self.boats + self.clouds:
             m.update(dt)
 
+    def put_water(self, view, wx, wy, col, limit):
+        """A water glint: only where the map actually shows water (not on a
+        street ribbon or bridge deck that overlaps a water tile)."""
+        wm = self.city.watermask
+        if 0 <= wx < wm.shape[0] and 0 <= wy < wm.shape[1] and wm[wx, wy]:
+            self.put(view, wx, wy, col, limit)
+
     def put(self, view, wx, wy, col, limit):
         """Plot one world pixel unless a nearer building covers it."""
         depth = self.city.depth
@@ -2140,11 +2148,11 @@ class Saver:
                 ox = int(((x * 7 + y * 13) % 9) - 4)
                 wy = int(sy) - 1 + (x % 3) - 1
                 for k in range(3):
-                    self.put(view, int(sx) + ox + k, wy, (200, 226, 255), lim)
+                    self.put_water(view, int(sx) + ox + k, wy, (200, 226, 255), lim)
             elif ph < 0.12:
                 ox = int(((x * 5 + y * 3) % 7) - 3)
                 for k in range(4):
-                    self.put(view, int(sx) + ox + k, int(sy) + 1, (24, 64, 128), lim)
+                    self.put_water(view, int(sx) + ox + k, int(sy) + 1, (24, 64, 128), lim)
 
         # boats
         for b in self.boats:
