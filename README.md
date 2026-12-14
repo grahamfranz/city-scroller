@@ -9,6 +9,9 @@ with real heights where OSM has them.
 Each city is lit for its real time of day: the sun's position is worked out from the
 city's latitude/longitude and the current date and time, so you get daylight, a golden
 dusk, or night with lit windows, street lamps and car headlights.
+The season follows the date too (flipped for the southern hemisphere): blossom in spring,
+autumn colours, bare trees in winter, and snow in cities where winters are snowy.
+Birds and gulls cross the sky by day.
 
 ## Files
 - `fetch_cities.py`: downloads OSM data (Overpass API) for each city in `cities.txt` and
@@ -28,7 +31,8 @@ Needs Python 3 with pygame, numpy and Pillow.
 ./cityscroller.py                          # windowed preview (N / Space = next city, Esc = quit)
 ./cityscroller.py --fullscreen --scale=3   # chunkier pixels
 ./cityscroller.py --prerender              # pre-render all cities (avoids a ~1 s pause on first show)
-./cityscroller.py --snapshot out.png Amsterdam --sun=-12   # one frame to a PNG; --sun forces the sun angle
+./cityscroller.py --snapshot out.png Amsterdam --sun=-12 --season=autumn
+                                           # one frame to a PNG; --sun / --season force the light and season
 ```
 Then pick "City Scroller" in xfce4-screensaver-preferences, or:
 ```

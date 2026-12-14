@@ -9,7 +9,8 @@ xscreensaver hack (draws into $XSCREENSAVER_WINDOW).
     cityscroller.py --fullscreen [--scale=3]
     cityscroller.py --prerender     render & cache every city image, then exit
     cityscroller.py --snapshot OUT.png [CITY] [--full] [--sun=DEG]   render one view to a PNG
-                    (--sun forces the sun elevation, e.g. --sun=-12 for night)
+                    (--sun forces the sun elevation, e.g. --sun=-12 for night;
+                     --season=spring|summer|autumn|winter|snow forces the season)
 """
 import glob
 import json
@@ -201,6 +202,7 @@ class CityRenderer:
         self.objects = data.get("objects", [])
         self.p = Proj(self.n)
         self.rng = random.Random(self.name)
+        self.season = data.get("_season", "summer")
         self.road_lines = []
         self.road_meta = []          # parallel to road_lines: (oneway, lanes)
         roads_in = data.get("roads") or []
@@ -266,18 +268,73 @@ class CityRenderer:
             sx, sy = self.p(x + rng.random(), y + rng.random(), z)
             s.set_at((int(sx), int(sy)), rng.choice(colors))
 
+    SEASON_GROUND = {"spring": ((112, 172, 78), 0.25), "autumn": ((150, 140, 70), 0.35),
+                     "winter": ((128, 124, 98), 0.5), "snow": ((234, 238, 244), 0.86)}
+
+    def sc(self, c):
+        """A single green colour, recoloured for the season (same rule as season_ground)."""
+        t = self.SEASON_GROUND.get(self.season)
+        if not t:
+            return c
+        col, f = t
+        return tuple(int(a * (1 - f) + b * f) for a, b in zip(c, col))
+
+    def season_ground(self, s):
+        """Recolour the green ground (lawns, parks, pitches, cemeteries) for the
+        season.  Done on the flat ground layer, before trees and buildings."""
+        target = self.SEASON_GROUND.get(self.season)
+        if not target:
+            return
+        import numpy as np
+        col, f = target
+        px = pygame.surfarray.pixels3d(s)
+        r, g, b = (px[..., i].astype(np.int16) for i in range(3))
+        green = (g > r + 12) & (g > b + 12)
+        for i in range(3):
+            ch = px[..., i]
+            ch[green] = (ch[green] * (1 - f) + col[i] * f).astype(np.uint8)
+        del px
+
     def tree(self, s, sx, sy, big=1.0, dark=False):
         rng = self.rng
         r = int(3 * big + rng.random() * 1.5)
         sx, sy = int(sx), int(sy)
+        season = self.season
+        evergreen = dark or rng.random() < 0.15
+        if season in ("winter", "snow") and not evergreen:
+            # bare deciduous tree: trunk, a few branches, a sparse twiggy crown
+            trunk, twig = (84, 62, 44), (104, 86, 70)
+            cy = sy - 2 - r
+            pygame.draw.line(s, trunk, (sx, sy), (sx, cy))
+            for dx in (-1, 1):
+                pygame.draw.line(s, trunk, (sx, cy + 2), (sx + dx * (r - 1), cy - 1))
+            for _ in range(r * r + 3):
+                a = rng.uniform(0, 2 * math.pi)
+                d = r * math.sqrt(rng.random())
+                x, y = int(sx + math.cos(a) * d), int(cy + math.sin(a) * d * 0.9)
+                s.set_at((x, y), twig if rng.random() < 0.6 else shade(twig, 0.8))
+                if season == "snow" and y < cy and rng.random() < 0.3:
+                    s.set_at((x, y), (236, 240, 246))
+            return
         pygame.draw.line(s, (90, 60, 36), (sx, sy), (sx, sy - 2))
         base = (40, 104, 44) if not dark else (30, 86, 40)
         base = mix(base, (70, 120, 40), rng.random() * 0.4)
+        if season == "autumn" and not evergreen:
+            base = rng.choice(((196, 96, 36), (214, 150, 40), (172, 62, 40), (160, 140, 52),
+                               (200, 120, 40), (74, 116, 46)))
+        elif season == "spring" and not evergreen:
+            base = rng.choice(((236, 168, 196), (244, 236, 232))) if rng.random() < 0.22 \
+                else mix(base, (120, 180, 70), 0.35)
+        elif season in ("winter", "snow"):
+            base = (34, 84, 52)          # conifer-ish dark green
         cy = sy - 2 - r
         pygame.draw.circle(s, shade(base, 0.6), (sx, cy + 1), r)
         pygame.draw.circle(s, base, (sx, cy), r)
         pygame.draw.circle(s, shade(base, 1.35), (sx - 1, cy - 1), max(1, r - 2))
         s.set_at((sx - 2, cy - 2), shade(base, 1.6))
+        if season == "snow":       # snow on the evergreens
+            pygame.draw.line(s, (236, 240, 246), (sx - r + 1, cy - r + 2), (sx + r - 2, cy - r + 2))
+            pygame.draw.line(s, (236, 240, 246), (sx - 1, cy - r + 1), (sx + 1, cy - r + 1))
 
     def stamp(self, s, depth, left, top, w, h, dval, draw):
         """Draw via a temporary surface so the drawn pixels can also be written
@@ -321,7 +378,7 @@ class CityRenderer:
                     k = "paved"
                 votes[k] = votes.get(k, 0) + 1
         k = max(votes, key=votes.get) if votes else "paved"
-        return {"green": GRASS_C[0], "ind": LUIND_C, "paved": (166, 164, 156)}[k]
+        return {"green": self.sc(GRASS_C[0]), "ind": LUIND_C, "paved": (166, 164, 156)}[k]
 
     def disc(self, s, gx, gy, r, color, z=0):
         p = self.p
@@ -1197,7 +1254,7 @@ class CityRenderer:
             elif r < 0.09 and b["levels"] >= 5:
                 self.water_tank(s, x + 0.55, y + 0.5, h)
             elif r < 0.12:
-                self.sub(s, x, y, h, (80, 140, 70), 0.25, 0.25, 0.7, 0.7)   # roof garden
+                self.sub(s, x, y, h, self.sc((80, 140, 70)), 0.25, 0.25, 0.7, 0.7)   # roof garden
         elif kind == "ind":
             for i in range(3):
                 u = 0.2 + i * 0.25
@@ -1484,6 +1541,7 @@ class CityRenderer:
         if self.road_lines or self.rail_lines:
             self.draw_network(s)
             self.restore_bridges(s)
+        self.season_ground(s)
 
         # objects per tile
         per_tile = {}
@@ -1556,7 +1614,10 @@ class City:
         self.proj = Proj(self.n)
         os.makedirs(CACHE_DIR, exist_ok=True)
         base = os.path.splitext(os.path.basename(path))[0]
-        cache = os.path.join(CACHE_DIR, f"{base}-v{RENDER_VERSION}.png")
+        self.season = season_for(self.data["lat"], self.data["lon"]) if Saver.season_override is None \
+            else Saver.season_override
+        self.data["_season"] = self.season
+        cache = os.path.join(CACHE_DIR, f"{base}-v{RENDER_VERSION}-{self.season}.png")
         dcache = cache.replace(".png", "-depth.png")
         if os.path.exists(cache) and os.path.exists(dcache) and \
                 os.path.getmtime(cache) >= os.path.getmtime(path):
@@ -1663,6 +1724,23 @@ def build_graph(lines):
                 adj[i].append(prev)
             prev = i
     return nodes, adj
+
+
+def season_for(lat, lon, when=None):
+    """'spring' / 'summer' / 'autumn' / 'winter' / 'snow' for today at this place.
+    Meteorological seasons, flipped south of the equator; the tropics stay green;
+    snowy winters only where they're the norm (NE US / Great Lakes)."""
+    import datetime as _dt
+    m = (when or _dt.date.today()).month
+    if abs(lat) < 31:       # tropics / subtropics (Rio, Hong Kong, New Orleans): green all year
+        return "summer"
+    if lat < 0:
+        m = (m + 5) % 12 + 1
+    s = {12: "winter", 1: "winter", 2: "winter", 3: "spring", 4: "spring", 5: "spring",
+         6: "summer", 7: "summer", 8: "summer"}.get(m, "autumn")
+    if s == "winter" and lat > 40.5 and -100 < lon < -30:
+        s = "snow"
+    return s
 
 
 def sun_elevation(lat, lon, when=None):
@@ -2025,6 +2103,77 @@ class Cloud:
             self.y = self.rng.uniform(-100, self.H - 300)
 
 
+BIRD_FRAMES = (    # wings up, level, down (relative pixels; body at 0,0)
+    ((0, 0), (-1, -1), (-2, -2), (1, -1), (2, -2)),
+    ((0, 0), (-1, 0), (-2, 0), (1, 0), (2, 0)),
+    ((0, 0), (-1, 0), (-2, 1), (1, 0), (2, 1)),
+    ((0, 0), (-1, 0), (-2, 0), (1, 0), (2, 0)),
+)
+
+
+class Flock:
+    """A small V (or loose group) of birds crossing the view, high above the city."""
+
+    def __init__(self, saver, rng):
+        self.saver, self.rng = saver, rng
+        self.wait = rng.uniform(0, 12)
+        self.birds = []
+
+    def spawn(self):
+        sv, rng = self.saver, self.rng
+        cx, cy = sv.cam[0] + sv.vw / 2, sv.cam[1] + sv.vh / 2
+        a = rng.uniform(0, 2 * math.pi)
+        self.ux, self.uy = math.cos(a), math.sin(a)
+        reach = math.hypot(sv.vw, sv.vh) / 2 + 40
+        side = rng.uniform(-0.35, 0.35) * reach
+        self.x = cx - self.ux * reach - self.uy * side
+        self.y = cy - self.uy * reach + self.ux * side
+        self.left = reach * 2 + 80
+        self.speed = rng.uniform(22, 36)
+        gull = sv.city.open_water and rng.random() < 0.6
+        self.color = (238, 238, 234) if gull else (44, 44, 50)
+        n = rng.randint(3, 11)
+        vee = rng.random() < 0.6
+        self.birds = []
+        for i in range(n):
+            if vee:
+                k, side_ = (i + 1) // 2, (1 if i % 2 else -1)
+                bx, by = -k * 5, side_ * k * 4         # along / across the heading
+            else:
+                bx, by = rng.uniform(-14, 6), rng.uniform(-10, 10)
+            self.birds.append((bx, by, rng.uniform(0, 4), rng.uniform(6, 9)))
+
+    def update(self, dt):
+        if not self.birds:
+            self.wait -= dt
+            if self.wait <= 0:
+                self.spawn()
+            return
+        d = self.speed * dt
+        self.x += self.ux * d
+        self.y += self.uy * d
+        self.left -= d
+        if self.left <= 0:
+            self.birds = []
+            self.wait = self.rng.uniform(6, 30)
+
+    def draw(self, view, now, tint):
+        if not self.birds:
+            return
+        sv = self.saver
+        col = tuple(c * t // 255 for c, t in zip(self.color, tint))
+        W, H = view.get_size()
+        for bx, by, ph, rate in self.birds:
+            wob = math.sin(now * 1.3 + ph) * 1.2
+            x = self.x + self.ux * bx - self.uy * (by + wob) - sv.ix
+            y = self.y + self.uy * bx + self.ux * (by + wob) - sv.iy
+            frame = BIRD_FRAMES[int(now * rate + ph) % 4]
+            for dx, dy in frame:
+                px, py = int(x) + dx, int(y) + dy
+                if 0 <= px < W and 0 <= py < H:
+                    view.set_at((px, py), col)
+
+
 # ------------------------------------------------------------- the saver ---
 def draw_panel(screen, font, lines, scale):
     pad = 6 * scale
@@ -2052,6 +2201,7 @@ def draw_panel(screen, font, lines, scale):
 
 class Saver:
     sun_override = None     # degrees; set by --sun= for testing
+    season_override = None  # set by --season= for testing
 
     def __init__(self, screen, scale, city_secs, speed):
         self.screen = screen
@@ -2097,6 +2247,7 @@ class Saver:
             self.boats += [CanalBoat(c, rng) for _ in range(min(10, len(c.canal_water) // 70))]
         W, H = c.surface.get_size()
         self.clouds = [Cloud(rng, W, H) for _ in range(16)]
+        self.flocks = [Flock(self, rng) for _ in range(3)]
         free = [b for b in self.boats if isinstance(b, Boat)]
         for b in free:
             b.others = free
@@ -2141,7 +2292,7 @@ class Saver:
             self.target = self.rand_point(far_from=self.cam)
         else:
             self.cam = (self.cam[0] + dx / d * step, self.cam[1] + dy / d * step)
-        for m in self.cars + self.trains + self.boats + self.clouds:
+        for m in self.cars + self.trains + self.boats + self.clouds + self.flocks:
             m.update(dt)
 
     def solid(self, size, col):
@@ -2390,6 +2541,9 @@ class Saver:
                     sx, sy = p(gx, gy, WATER_Z)
                     self.put(view, int(sx), int(sy) - 3, (255, 236, 170), int(gx) + int(gy))
 
+        if self.sun_up:             # birds fly by day, under the clouds
+            for fl in self.flocks:
+                fl.draw(view, now, tint)
         for cl in self.clouds:      # clouds last: above the lights, pre-tinted
             view.blit(cl.lit, (int(cl.x - ix), int(cl.y - iy)))
 
@@ -2437,6 +2591,8 @@ def main():
         for a in args:
             if a.startswith("--sun="):
                 Saver.sun_override = float(a[6:])
+            if a.startswith("--season="):
+                Saver.season_override = a[9:]
         sv = Saver(screen, 2, 1e9, 14)
         if which:
             match = [p for p in sv.paths if which.lower() in os.path.basename(p).lower()]
