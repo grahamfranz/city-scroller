@@ -514,6 +514,7 @@ def bake(osm, bbox, lat):
     # ---------------------------------------------------------- roads & rail
     road_tiles = {}
     road_lines = []
+    road_meta = []      # per road line: [oneway 0/1, lanes 0 = unknown]
     rail_lines = []
     for tags, rings, _h, geoms in ways:
         hw = tags.get("highway")
@@ -525,10 +526,18 @@ def bake(osm, bbox, lat):
             continue
         rc = ROAD_CLASS[hw]
         br = tags.get("bridge") not in (None, "no")
+        oneway = int(tags.get("oneway") in ("yes", "1", "true", "-1") or
+                     tags.get("junction") in ("roundabout", "circular") or
+                     (hw in ("motorway", "motorway_link") and tags.get("oneway") != "no"))
+        try:
+            lanes = max(0, min(8, int(float(tags.get("lanes", "0").split(";")[0]))))
+        except ValueError:
+            lanes = 0
         for g in geoms:
             pts = [tproj(p) for p in g]
             if len(pts) > 1:
                 road_lines.append([rc, [[round(a, 2), round(b, 2)] for a, b in pts]])
+                road_meta.append([oneway, lanes])
             for t in line_tiles(pts):
                 old = road_tiles.get(t, (0, False))
                 road_tiles[t] = (max(old[0], rc), old[1] or br)
@@ -634,7 +643,7 @@ def bake(osm, bbox, lat):
                 heights[y, x] = int(min(255, round(blist[b]["lv"])))
     return {"tiles": grid, "aux": aux, "heights": heights, "bids": new_bids,
             "buildings": blist, "objects": objects, "ferries": ferries,
-            "roads": road_lines, "rails": rail_lines}
+            "roads": road_lines, "road_meta": road_meta, "rails": rail_lines}
 
 
 # ------------------------------------------------------------------- save ---

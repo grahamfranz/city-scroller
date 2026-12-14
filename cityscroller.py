@@ -38,7 +38,7 @@ import pygame  # noqa: E402
 
 DATA_DIR = os.path.expanduser("~/.local/share/city-scroller/cities")
 CACHE_DIR = os.path.expanduser("~/.cache/city-scroller")
-RENDER_VERSION = 15
+RENDER_VERSION = 16
 
 TW, TH = 32, 16          # tile diamond size in base pixels
 HW, HH = TW // 2, TH // 2
@@ -202,9 +202,19 @@ class CityRenderer:
         self.p = Proj(self.n)
         self.rng = random.Random(self.name)
         self.road_lines = []
-        for rc, pts in data.get("roads") or []:
+        self.road_meta = []          # parallel to road_lines: (oneway, lanes)
+        roads_in = data.get("roads") or []
+        meta_in = data.get("road_meta") or [[0, 0]] * len(roads_in)
+        for (rc, pts), (ow, ln) in zip(roads_in, meta_in):
             for piece in clip_polyline(pts, self.n):
                 self.road_lines.append((rc, piece))
+                self.road_meta.append((ow, ln))
+        # yellow centre lines for opposing traffic: the Americas; white elsewhere
+        self.yellow_centre = data.get("lon", 0) < -30
+        self.seg_meta = {}
+        for (rc, pts), m in zip(self.road_lines, self.road_meta):
+            for a, b in zip(pts, pts[1:]):
+                self.seg_meta[(tuple(a), tuple(b))] = m
         self.rail_lines = [pc for pts in data.get("rails") or [] for pc in clip_polyline(pts, self.n)]
         self.junctions = junctions(self.road_lines)
         # spatial index of road segments by tile, for keeping trees off the asphalt
@@ -377,18 +387,9 @@ class CityRenderer:
                 self.ribbon(s, pts, ROAD_W[rc] + 0.12, SIDEWALK)
         for rc, pts in sorted(roads, key=lambda r: r[0]):
             self.ribbon(s, pts, ROAD_W[rc], ASPHALT_HW if rc == 3 else ASPHALT)
-        white, yellow = (220, 220, 210), (226, 192, 60)
-        for rc, pts in roads:
-            trim = ROAD_W[rc] + 0.15
-            if rc == 1:
-                self.dashes(s, pts, 0, 0.2, 0.45, white, trim)
-            elif rc == 2:
-                self.dashes(s, pts, -0.035, 1, 1, yellow, trim)
-                self.dashes(s, pts, 0.035, 1, 1, yellow, trim)
-            else:
-                self.dashes(s, pts, 0, 1, 1, yellow, trim)
-                for off in (-0.22, 0.22):
-                    self.dashes(s, pts, off, 0.2, 0.5, white, trim)
+        white = (220, 220, 210)
+        for (rc, pts), (ow, lanes) in zip(roads, self.road_meta):
+            self.markings(s, rc, pts, ow, lanes, ROAD_W[rc] + 0.15)
         # clear markings out of junction boxes (centre lines shouldn't cross them)
         for (jx, jy), (deg, wmax, rcmax) in self.junctions.items():
             self.disc(s, jx, jy, wmax * 0.98, ASPHALT_HW if rcmax == 3 else ASPHALT)
@@ -452,6 +453,34 @@ class CityRenderer:
                             b = (jx + ux * (b0 + 0.12) + nx * o, jy + uy * (b0 + 0.12) + ny * o)
                             pygame.draw.line(s, white, self.p(*a), self.p(*b))
                             o += 0.09
+
+    def markings(self, s, rc, pts, oneway, lanes, trim, z=0):
+        """Lane markings.  One-way carriageways: white lane dividers only.
+        Two-way: a centre line (double solid yellow on main roads in the
+        Americas, dashed white elsewhere) plus white lane dividers each side."""
+        white, yellow = (220, 220, 210), (226, 192, 60)
+        w = ROAD_W[rc]
+        if oneway:
+            # only as many lanes as fit legibly in the drawn width (~0.2 tile each)
+            n = min(lanes or (3 if rc == 3 else 2 if rc == 2 else 1), max(1, int(2 * w / 0.2)))
+            for k in range(1, n):
+                self.dashes(s, pts, -w + 2 * w * k / n, 0.2, 0.5, white, trim, z)
+            return
+        per = min(max(1, (lanes or 2) // 2), max(1, int(w / 0.2)))   # lanes each way
+        if self.yellow_centre:
+            if rc >= 2:
+                self.dashes(s, pts, -0.035, 1, 1, yellow, trim, z)
+                self.dashes(s, pts, 0.035, 1, 1, yellow, trim, z)
+            else:
+                self.dashes(s, pts, 0, 0.2, 0.45, yellow, trim, z)
+        else:
+            if rc >= 2:
+                self.dashes(s, pts, 0, 0.3, 0.5, white, trim, z)
+            else:
+                self.dashes(s, pts, 0, 0.2, 0.45, white, trim, z)
+        for j in range(1, per):
+            for sgn in (-1, 1):
+                self.dashes(s, pts, sgn * w * j / per, 0.2, 0.5, white, trim, z)
 
     def ties(self, s, pts, z=0):
         p = self.p
@@ -692,32 +721,30 @@ class CityRenderer:
         p = self.p
         z = 0           # street level: cars drive on it, no step at either end
         box = (x - 0.001, y - 0.001, x + 1.001, y + 1.001)
-        roads = [(rc, pc) for a, b, w, rc in self.seg_index.get((x, y), ())
+        roads = [(rc, pc, self.seg_meta.get((tuple(a), tuple(b)), (0, 0)))
+                 for a, b, w, rc in self.seg_index.get((x, y), ())
                  for pc in clip_box([a, b], *box)]
         rails = [pc for a, b in self.rail_index.get((x, y), ()) for pc in clip_box([a, b], *box)]
         if not roads and not rails:
             return
         deck = (120, 116, 110)
         for zz in range(WATER_Z, z):    # solid side face down to the water
-            for rc, pc in roads:
+            for rc, pc, _m in roads:
                 self.ribbon(s, pc, ROAD_W[rc] + 0.14, shade(deck, 0.55), zz, caps=False)
             for pc in rails:
                 self.ribbon(s, pc, 0.24, shade(deck, 0.55), zz, caps=False)
-        for rc, pc in roads:
+        for rc, pc, _m in roads:
             self.ribbon(s, pc, ROAD_W[rc] + 0.14, deck, z, caps=False)
         for pc in rails:
             self.ribbon(s, pc, 0.24, deck, z, caps=False)
             self.ties(s, pc, z)
             for off in (-0.07, 0.07):
                 self.dashes(s, pc, off, 1, 1, (190, 190, 196), 0, z)
-        for rc, pc in roads:
+        for rc, pc, (ow, ln) in roads:
             self.ribbon(s, pc, ROAD_W[rc], ASPHALT_HW if rc == 3 else ASPHALT, z, caps=False)
-            if rc == 2:
-                self.dashes(s, pc, 0, 1, 1, (226, 192, 60), 0, z)
-            else:
-                self.dashes(s, pc, 0, 0.2, 0.45, (220, 220, 210), 0, z)
+            self.markings(s, rc, pc, ow, ln, 0, z)
         rail_c = (214, 214, 208)
-        decks = [(pc[0], pc[-1], ROAD_W[rc] + 0.14) for rc, pc in roads] + \
+        decks = [(pc[0], pc[-1], ROAD_W[rc] + 0.14) for rc, pc, _m in roads] + \
                 [(pc[0], pc[-1], 0.24) for pc in rails]
         for j, (a, b, hw) in enumerate(decks):
             dx, dy = b[0] - a[0], b[1] - a[1]
