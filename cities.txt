@@ -1,0 +1,17 @@
+# name, latitude, longitude  (centre of a ~2.5 km square)
+New York - Midtown, 40.7549, -73.9840
+Chicago - The Loop, 41.8819, -87.6278
+San Francisco, 37.7946, -122.4020
+Seattle, 47.6080, -122.3370
+Venice, 45.4375, 12.3358
+Amsterdam, 52.3700, 4.8930
+Paris, 48.8580, 2.3400
+London - The City, 51.5120, -0.0900
+Tokyo - Shinjuku, 35.6910, 139.7000
+Hong Kong - Central, 22.2820, 114.1600
+Sydney - Harbour, -33.8600, 151.2100
+Rio de Janeiro - Copacabana, -22.9710, -43.1860
+Barcelona - Eixample, 41.3920, 2.1650
+Washington DC, 38.8920, -77.0300
+New Orleans, 29.9550, -90.0700
+Boston, 42.3580, -71.0580

@@ -1,0 +1,721 @@
+#!/usr/bin/env python3
+"""Fetch OpenStreetMap data for real cities and bake it into isometric tile grids.
+
+Each city becomes a JSON file in ~/.local/share/city-scroller/cities/ holding a
+GRID x GRID tile map plus buildings, point objects and ferry routes.
+
+Usage:
+    fetch_cities.py                 # fetch every city in cities.txt that isn't cached yet
+    fetch_cities.py --force         # refetch everything
+    fetch_cities.py --rebake        # re-bake from cached raw OSM data (no network)
+    fetch_cities.py "Name" lat lon  # fetch a single extra city
+"""
+import json
+import math
+import os
+import re
+import sys
+import time
+import urllib.parse
+import urllib.request
+
+import numpy as np
+from PIL import Image, ImageDraw
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.path.expanduser("~/.local/share/city-scroller/cities")
+RAW_DIR = os.path.expanduser("~/.cache/city-scroller/osm")
+OVERPASS = "https://overpass-api.de/api/interpreter"
+UA = "city-scroller-screensaver/1.0"
+FORMAT = 2
+
+GRID = 128          # tiles per side
+TILE_M = 20.0       # metres per tile
+SS = 4              # supersampling for rasterising areas
+
+# Tile codes (shared with the renderer)
+(GRASS, WATER, PARK, FOREST, ROAD, _UNUSED, RAIL, RES, COM, IND, CIVIC,
+ LU_RES, LU_COM, LU_IND, BEACH, PLAZA, PARKING, PITCH, POOL, PIER, CEMETERY,
+ CONSTRUCTION) = range(22)
+
+# aux values
+SPORT = {"soccer": 1, "american_football": 1, "rugby_union": 1, "rugby_league": 1,
+         "australian_football": 1, "cricket": 1, "field_hockey": 1,
+         "tennis": 2, "basketball": 3, "baseball": 4, "softball": 4,
+         "athletics": 5, "running": 5, "multi": 3, "volleyball": 3}
+BRIDGE_FLAG = 4
+
+RES_TAGS = {"house", "residential", "apartments", "detached", "semidetached_house",
+            "terrace", "bungalow", "dormitory", "cabin", "farm"}
+COM_TAGS = {"commercial", "retail", "office", "hotel", "supermarket", "kiosk", "mall"}
+IND_TAGS = {"industrial", "warehouse", "factory", "manufacture", "hangar", "storage_tank",
+            "service", "garage", "garages", "transportation", "parking"}
+CIVIC_TAGS = {"church", "cathedral", "chapel", "school", "university", "hospital", "public",
+              "civic", "government", "train_station", "stadium", "museum", "college",
+              "mosque", "temple", "synagogue", "fire_station", "library", "basilica",
+              "shrine", "townhall", "courthouse", "grandstand"}
+
+ROAD_CLASS = {"motorway": 3, "trunk": 3, "motorway_link": 2, "trunk_link": 2,
+              "primary": 2, "secondary": 2, "tertiary": 2, "primary_link": 2,
+              "secondary_link": 2, "tertiary_link": 1, "residential": 1,
+              "unclassified": 1, "living_street": 1}
+
+NAMED_COLORS = {
+    "white": (236, 234, 226), "black": (52, 52, 56), "grey": (150, 150, 150),
+    "gray": (150, 150, 150), "lightgrey": (196, 196, 192), "lightgray": (196, 196, 192),
+    "darkgrey": (96, 96, 100), "darkgray": (96, 96, 100), "silver": (190, 192, 196),
+    "red": (170, 64, 52), "darkred": (120, 44, 40), "brown": (130, 86, 60),
+    "maroon": (110, 50, 44), "beige": (220, 204, 168), "tan": (206, 180, 140),
+    "cream": (238, 228, 196), "yellow": (226, 200, 90), "orange": (214, 130, 60),
+    "pink": (220, 160, 160), "green": (90, 140, 90), "darkgreen": (52, 96, 60),
+    "lightgreen": (150, 196, 140), "blue": (80, 110, 170), "lightblue": (150, 180, 214),
+    "darkblue": (50, 64, 110), "navy": (50, 60, 100), "teal": (70, 130, 130),
+    "sandstone": (214, 190, 140), "brick": (166, 84, 60), "copper": (100, 160, 140),
+    "gold": (214, 180, 80), "ivory": (240, 236, 220), "khaki": (196, 186, 130),
+    "olive": (128, 128, 70), "purple": (120, 80, 130), "terracotta": (190, 100, 70),
+}
+
+
+def parse_color(v):
+    if not v:
+        return None
+    v = v.strip().lower().replace(" ", "").replace("_", "")
+    m = re.fullmatch(r"#?([0-9a-f]{6})", v)
+    if m:
+        h = m.group(1)
+        return [int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)]
+    m = re.fullmatch(r"#?([0-9a-f]{3})", v)
+    if m:
+        return [int(c * 2, 16) for c in m.group(1)]
+    c = NAMED_COLORS.get(v)
+    return list(c) if c else None
+
+
+def parse_num(v):
+    if not v:
+        return None
+    m = re.match(r"\s*([0-9]+(?:\.[0-9]+)?)", v)
+    if not m:
+        return None
+    x = float(m.group(1))
+    if "ft" in v or "'" in v:
+        x *= 0.3048
+    return x
+
+
+# ---------------------------------------------------------------- download ---
+def overpass_query(lat, lon, half_m):
+    dlat = half_m / 111320.0
+    dlon = half_m / (111320.0 * math.cos(math.radians(lat)))
+    s, w, n, e = lat - dlat, lon - dlon, lat + dlat, lon + dlon
+    bbox = f"{s},{w},{n},{e}"
+    q = f"""
+[out:json][timeout:180][maxsize:536870912];
+(
+  way["building"]({bbox});
+  relation["building"]({bbox});
+  way["building:part"]({bbox});
+  way["highway"]({bbox});
+  way["railway"~"^(rail|light_rail|subway|tram|narrow_gauge)$"]["tunnel"!="yes"]({bbox});
+  way["natural"~"^(water|wood|beach|sand|scrub|grassland|heath|wetland|tree_row|coastline)$"]({bbox});
+  relation["natural"~"^(water|wood|beach)$"]({bbox});
+  way["waterway"~"^(river|riverbank|canal|dock)$"]({bbox});
+  way["landuse"]({bbox});
+  relation["landuse"]({bbox});
+  way["leisure"~"^(park|garden|pitch|golf_course|playground|nature_reserve|stadium|swimming_pool|track|marina)$"]({bbox});
+  relation["leisure"~"^(park|garden|golf_course|nature_reserve|stadium)$"]({bbox});
+  way["amenity"~"^(parking|grave_yard|fountain)$"]({bbox});
+  relation["amenity"="parking"]({bbox});
+  way["place"~"^(island|square)$"]({bbox});
+  relation["place"="island"]({bbox});
+  way["area:highway"]({bbox});
+  way["man_made"~"^(pier|breakwater|groyne|tower|lighthouse|crane|chimney|water_tower|mast)$"]({bbox});
+  node["man_made"~"^(tower|lighthouse|crane|chimney|water_tower|mast)$"]({bbox});
+  node["natural"="tree"]({bbox});
+  node["amenity"="fountain"]({bbox});
+  way["route"="ferry"]({bbox});
+);
+out geom qt;
+"""
+    body = urllib.parse.urlencode({"data": q}).encode()
+    req = urllib.request.Request(OVERPASS, data=body, headers={"User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=240) as r:
+        return json.load(r), (s, w, n, e)
+
+
+def assemble(segments):
+    """Join multipolygon member ways into closed rings by matching endpoints."""
+    key = lambda p: (round(p["lat"], 7), round(p["lon"], 7))
+    segs = [list(s) for s in segments if len(s) > 1]
+    rings = []
+    while segs:
+        ring = segs.pop()
+        changed = True
+        while key(ring[0]) != key(ring[-1]) and changed:
+            changed = False
+            for i, sgm in enumerate(segs):
+                if key(sgm[0]) == key(ring[-1]):
+                    ring += sgm[1:]
+                elif key(sgm[-1]) == key(ring[-1]):
+                    ring += sgm[::-1][1:]
+                elif key(sgm[-1]) == key(ring[0]):
+                    ring = sgm[:-1] + ring
+                elif key(sgm[0]) == key(ring[0]):
+                    ring = sgm[::-1][:-1] + ring
+                else:
+                    continue
+                segs.pop(i)
+                changed = True
+                break
+        rings.append(ring)
+    return rings
+
+
+def coast_water_mask(coast, size):
+    """Split the map along coastline ways into regions, then let each region vote
+    water/land from sample points on either side of the lines (OSM convention:
+    land on the left, water on the right). Robust to small gaps in the lines."""
+    lines = Image.new("I", (size, size), 0)
+    ld = ImageDraw.Draw(lines)
+    for pts in coast:
+        ld.line(pts, fill=-1, width=2)
+    arr = np.array(lines)
+    label = 0
+    while True:
+        free = np.argwhere(arr == 0)
+        if len(free) == 0 or label > 500:
+            break
+        y, x = free[0]
+        label += 1
+        ImageDraw.floodfill(lines, (int(x), int(y)), label)
+        arr = np.array(lines)
+    votes = {}
+    for pts in coast:
+        for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+            dx, dy = x1 - x0, y1 - y0
+            L = math.hypot(dx, dy)
+            if L == 0:
+                continue
+            nx, ny = -dy / L, dx / L      # right-hand side in y-down coords = water
+            for t in np.linspace(0.1, 0.9, max(1, int(L / 6))):
+                px, py = x0 + dx * t, y0 + dy * t
+                for sgn in (1, -1):
+                    qx, qy = int(px + sgn * nx * 4), int(py + sgn * ny * 4)
+                    if 0 <= qx < size and 0 <= qy < size and arr[qy, qx] > 0:
+                        v = votes.setdefault(int(arr[qy, qx]), [0, 0])
+                        v[0 if sgn == 1 else 1] += 1
+    if not votes:
+        return None
+    water_labels = [k for k, (w, l) in votes.items() if w > l]
+    water = np.isin(arr, water_labels)
+    line_px = arr < 0
+    if line_px.any():
+        nb = np.zeros_like(arr, dtype=np.int32)
+        for sy in (-2, 0, 2):
+            for sx in (-2, 0, 2):
+                nb += np.roll(np.roll(water, sy, 0), sx, 1)
+        water = np.where(line_px, nb >= 5, water)
+    return water
+
+
+def line_tiles(pts):
+    """4-connected list of tiles a polyline (in tile coords) passes through."""
+    out = []
+    seen = set()
+
+    def add(t):
+        if t not in seen and 0 <= t[0] < GRID and 0 <= t[1] < GRID:
+            seen.add(t)
+            out.append(t)
+
+    prev = None
+    for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+        L = math.hypot(x1 - x0, y1 - y0)
+        n = max(1, int(L / 0.2))
+        for i in range(n + 1):
+            t = i / n
+            fx, fy = x0 + (x1 - x0) * t, y0 + (y1 - y0) * t
+            cur = (int(math.floor(fx)), int(math.floor(fy)))
+            if prev is None:
+                add(cur)
+            elif cur != prev:
+                if cur[0] != prev[0] and cur[1] != prev[1]:
+                    # diagonal step: add the corner tile nearer the line
+                    a = (cur[0], prev[1])
+                    b = (prev[0], cur[1])
+
+                    def dist(tile):
+                        cx, cy = tile[0] + 0.5, tile[1] + 0.5
+                        return abs((x1 - x0) * (y0 - cy) - (x0 - cx) * (y1 - y0)) / (L or 1)
+                    add(a if dist(a) <= dist(b) else b)
+                add(cur)
+            prev = cur
+    return out
+
+
+def poly_area(rings):
+    a = 0.0
+    for r in rings:
+        for (x0, y0), (x1, y1) in zip(r, r[1:]):
+            a += x0 * y1 - x1 * y0
+    return abs(a) / 2
+
+
+# ------------------------------------------------------------------- bake ---
+def bake(osm, bbox, lat):
+    s, w, n, e = bbox
+    size = GRID * SS
+
+    def proj(pt):
+        return ((pt["lon"] - w) / (e - w) * size, (n - pt["lat"]) / (n - s) * size)
+
+    def tproj(pt):
+        x, y = proj(pt)
+        return (x / SS, y / SS)
+
+    px_per_m = SS / TILE_M
+    cls = Image.new("L", (size, size), GRASS)
+    d = ImageDraw.Draw(cls)
+    aux_img = Image.new("L", (size, size), 0)
+
+    ways = []      # (tags, rings, holes, raw_geometry_lists)
+    coast = []
+    nodes = []
+    for el in osm.get("elements", []):
+        tags = el.get("tags", {})
+        if el["type"] == "node":
+            nodes.append((tags, el))
+        elif el["type"] == "way" and "geometry" in el:
+            pts = [proj(p) for p in el["geometry"]]
+            if tags.get("natural") == "coastline":
+                coast.append(pts)
+                continue
+            ways.append((tags, [pts], [], [el["geometry"]]))
+        elif el["type"] == "relation":
+            outer = [m["geometry"] for m in el.get("members", [])
+                     if m.get("role") in ("outer", "") and m.get("type") == "way" and "geometry" in m]
+            inner = [m["geometry"] for m in el.get("members", [])
+                     if m.get("role") == "inner" and m.get("type") == "way" and "geometry" in m]
+            if outer:
+                orings = assemble(outer)
+                rings = [[proj(p) for p in r] for r in orings]
+                holes = [[proj(p) for p in r] for r in assemble(inner)]
+                ways.append((tags, rings, holes, orings))
+
+    def closed(pts):
+        return len(pts) > 2 and abs(pts[0][0] - pts[-1][0]) < 1e-6 and abs(pts[0][1] - pts[-1][1]) < 1e-6
+
+    def fill(rings, val, holes=(), aux=0):
+        mask = Image.new("1", (size, size), 0)
+        md = ImageDraw.Draw(mask)
+        for r in rings:
+            if len(r) > 2:
+                md.polygon(r, fill=1)
+        for r in holes:
+            if len(r) > 2:
+                md.polygon(r, fill=0)
+        cls.paste(val, mask=mask)
+        aux_img.paste(aux, mask=mask)
+
+    if coast:
+        water = coast_water_mask(coast, size)
+        if water is not None:
+            cls = Image.fromarray(np.where(water, WATER, GRASS).astype(np.uint8))
+            d = ImageDraw.Draw(cls)
+
+    def area_class(tags):
+        lu = tags.get("landuse")
+        nat = tags.get("natural")
+        lei = tags.get("leisure")
+        am = tags.get("amenity")
+        if tags.get("place") == "island":
+            return 0, GRASS, 0
+        if lei == "swimming_pool" and tags.get("indoor") != "yes" and tags.get("location") != "roof":
+            return 6, POOL, 0
+        if nat == "water" or lu in ("reservoir", "basin") or tags.get("waterway") in ("riverbank", "dock"):
+            return 5, WATER, 0
+        if am == "fountain":
+            return 6, POOL, 0
+        if tags.get("man_made") in ("pier", "breakwater", "groyne"):
+            return 6, PIER, 0
+        if am == "parking" and tags.get("parking", "surface") == "surface":
+            return 3, PARKING, 0
+        if lei == "pitch":
+            return 4, PITCH, SPORT.get(tags.get("sport", "").split(";")[0], 1)
+        if lei == "track":
+            return 3, PITCH, 5
+        if lu == "cemetery" or am == "grave_yard":
+            return 2, CEMETERY, 0
+        if nat in ("beach", "sand"):
+            return 3, BEACH, 0
+        if nat in ("wood", "scrub", "heath", "wetland") or lu == "forest":
+            return 2, FOREST, 0
+        if lei in ("park", "garden", "golf_course", "playground", "nature_reserve", "stadium") or \
+                lu in ("grass", "recreation_ground", "meadow", "village_green", "allotments") or \
+                nat == "grassland":
+            return 2, PARK, 0
+        if lu == "residential":
+            return 1, LU_RES, 0
+        if lu in ("commercial", "retail"):
+            return 1, LU_COM, 0
+        if lu == "construction":
+            return 1, CONSTRUCTION, 0
+        if lu in ("industrial", "railway", "port", "brownfield", "landfill", "quarry"):
+            return 1, LU_IND, 0
+        if tags.get("area:highway") or tags.get("place") == "square" or \
+                (tags.get("highway") == "pedestrian" and tags.get("area") == "yes"):
+            return 4, PLAZA, 0
+        return None
+
+    areas = []
+    for tags, rings, holes, _g in ways:
+        if "building" in tags or "building:part" in tags:
+            continue
+        if tags.get("place") == "island" or (rings and (len(rings) > 1 or holes or closed(rings[0]))):
+            ac = area_class(tags)
+            if ac:
+                areas.append((ac[0], ac[1], rings, holes, ac[2]))
+    for _, val, rings, holes, aux in sorted(areas, key=lambda a: a[0]):
+        fill(rings, val, holes, aux)
+
+    for tags, rings, _h, _g in ways:
+        ww = tags.get("waterway")
+        if ww in ("river", "canal") and not closed(rings[0]):
+            width = (30 if ww == "river" else 12) * px_per_m
+            for r in rings:
+                d.line(r, fill=WATER, width=max(2, int(width)))
+        if tags.get("man_made") in ("pier", "breakwater", "groyne") and not closed(rings[0]):
+            for r in rings:
+                d.line(r, fill=PIER, width=max(2, int(6 * px_per_m)))
+        if tags.get("highway") == "pedestrian" and tags.get("area") != "yes":
+            for r in rings:
+                d.line(r, fill=PLAZA, width=3)
+
+    # ---------------------------------------------------------- buildings
+    buildings = [None]   # index 0 = no building
+    bld = Image.new("L", (size, size), 0)
+    db = ImageDraw.Draw(bld)
+    bid = Image.new("I", (size, size), 0)
+    dbi = ImageDraw.Draw(bid)
+    bld_code = {"r": 1, "c": 2, "i": 3, "v": 4, "u": 5}
+
+    def levels(tags):
+        h = parse_num(tags.get("height"))
+        if h:
+            return h / 3.2
+        lv = parse_num(tags.get("building:levels"))
+        if lv:
+            return lv + (0.5 if tags.get("roof:shape") not in (None, "flat") else 0)
+        b = tags.get("building")
+        if b in ("house", "detached", "bungalow", "garage", "garages", "shed", "hut", "semidetached_house"):
+            return 1.6
+        return 0  # unknown; renderer picks something from zone
+
+    def kind_of(tags):
+        b = tags.get("building") or tags.get("building:part")
+        rel = tags.get("religion")
+        pow_ = tags.get("amenity") == "place_of_worship"
+        if b in ("church", "cathedral", "chapel", "basilica") or (pow_ and rel == "christian"):
+            return "church"
+        if b == "mosque" or (pow_ and rel == "muslim"):
+            return "mosque"
+        if b in ("temple", "shrine", "synagogue") or pow_:
+            return "temple"
+        if b in ("stadium", "grandstand") or tags.get("leisure") == "stadium":
+            return "stadium"
+        if b == "hospital" or tags.get("amenity") == "hospital":
+            return "hospital"
+        if b == "train_station" or tags.get("railway") == "station":
+            return "station"
+        if b in ("greenhouse", "glasshouse"):
+            return "greenhouse"
+        if b == "parking" or tags.get("amenity") == "parking":
+            return "garage"
+        return None
+
+    def add_building(tags, rings, is_part):
+        b = tags.get("building")
+        z = None
+        if not is_part:
+            if not b or tags.get("location") == "underground" or b in ("roof", "no"):
+                return
+            if b in RES_TAGS:
+                z = "r"
+            elif b in COM_TAGS:
+                z = "c"
+            elif b in IND_TAGS:
+                z = "i"
+            elif b in CIVIC_TAGS or tags.get("amenity") in CIVIC_TAGS or \
+                    tags.get("amenity") == "place_of_worship":
+                z = "v"
+            else:
+                z = "u"
+        elif tags.get("building:part") in ("roof", "no"):
+            return
+        rec = {
+            "lv": round(levels(tags), 1),
+            "kind": kind_of(tags),
+            "wall": parse_color(tags.get("building:colour") or tags.get("colour")),
+            "roof": parse_color(tags.get("roof:colour")),
+            "shape": tags.get("roof:shape"),
+            "part": is_part,
+        }
+        buildings.append(rec)
+        idx = len(buildings) - 1
+        for r in rings:
+            if len(r) > 2:
+                if z:
+                    db.polygon(r, fill=bld_code[z])
+                dbi.polygon(r, fill=idx)
+
+    outlines = [(t, r) for t, r, _h, _g in ways if t.get("building") and "building:part" not in t]
+    parts = [(t, r) for t, r, _h, _g in ways if "building:part" in t]
+    # big first so small buildings (and parts) inside larger ones stay visible
+    for tags, rings in sorted(outlines, key=lambda a: -poly_area(a[1])):
+        add_building(tags, rings, False)
+    for tags, rings in sorted(parts, key=lambda a: -poly_area(a[1])):
+        add_building(tags, rings, True)
+
+    # ---------------------------------------------------------- downsample
+    def blocks(img):
+        a = np.array(img).reshape(GRID, SS, GRID, SS)
+        return a.transpose(0, 2, 1, 3).reshape(GRID, GRID, SS * SS)
+
+    cls_b = blocks(cls)
+    aux_b = blocks(aux_img)
+    bld_b = blocks(bld)
+    bid_b = blocks(bid)
+
+    grid = np.zeros((GRID, GRID), np.uint8)
+    aux = np.zeros((GRID, GRID), np.uint8)
+    bids = np.zeros((GRID, GRID), np.int32)
+    for y in range(GRID):
+        for x in range(GRID):
+            c = np.bincount(cls_b[y, x], minlength=32)
+            base = int(c.argmax())
+            if c[WATER] >= 8:
+                base = WATER
+            t = base
+            if base == PITCH:
+                aux[y, x] = np.bincount(aux_b[y, x]).argmax()
+            bc = np.bincount(bld_b[y, x], minlength=6)
+            ids = bid_b[y, x][bid_b[y, x] > 0]
+            if bc[1:].sum() >= 6 and base not in (WATER, POOL) and len(ids):
+                z = int(bc[1:].argmax()) + 1
+                if z == 5:   # untyped building: take zoning from landuse
+                    z = {LU_RES: 1, LU_COM: 2, LU_IND: 3}.get(base, 0)
+                    if z == 0:
+                        z = 1 if bc[1:].sum() < 10 else 2
+                t = {1: RES, 2: COM, 3: IND, 4: CIVIC}[z]
+                vals, counts = np.unique(ids, return_counts=True)
+                bids[y, x] = vals[counts.argmax()]
+            grid[y, x] = t
+
+    # ---------------------------------------------------------- roads & rail
+    road_tiles = {}
+    road_lines = []
+    rail_lines = []
+    for tags, rings, _h, geoms in ways:
+        hw = tags.get("highway")
+        if hw not in ROAD_CLASS or tags.get("area") == "yes":
+            continue
+        if tags.get("tunnel") in ("yes", "building_passage") or tags.get("layer", "0").startswith("-"):
+            continue
+        if hw == "service" and tags.get("service") in ("parking_aisle", "driveway", "drive-through", "alley"):
+            continue
+        rc = ROAD_CLASS[hw]
+        br = tags.get("bridge") not in (None, "no")
+        for g in geoms:
+            pts = [tproj(p) for p in g]
+            if len(pts) > 1:
+                road_lines.append([rc, [[round(a, 2), round(b, 2)] for a, b in pts]])
+            for t in line_tiles(pts):
+                old = road_tiles.get(t, (0, False))
+                road_tiles[t] = (max(old[0], rc), old[1] or br)
+    for (x, y), (rc, br) in road_tiles.items():
+        base = grid[y, x]
+        bridge = br and base in (WATER, POOL, PIER)   # only real bridges over water are raised
+        if base in (WATER, POOL) and not bridge:
+            continue      # quay street skimming the water: keep the water tile
+        grid[y, x] = ROAD
+        aux[y, x] = rc | (BRIDGE_FLAG if bridge else 0)
+        bids[y, x] = 0
+    for tags, rings, _h, geoms in ways:
+        if not tags.get("railway") or tags.get("tunnel") == "yes":
+            continue
+        br = tags.get("bridge") not in (None, "no")
+        for g in geoms:
+            pts = [tproj(p) for p in g]
+            if len(pts) > 1:
+                rail_lines.append([[round(a, 2), round(b, 2)] for a, b in pts])
+            for (x, y) in line_tiles(pts):
+                if grid[y, x] == ROAD:
+                    continue      # level crossing: keep the road
+                base = grid[y, x]
+                if base in (WATER, POOL) and not br:
+                    continue
+                grid[y, x] = RAIL
+                aux[y, x] = BRIDGE_FLAG if (br and base in (WATER, POOL, PIER)) else 0
+                bids[y, x] = 0
+
+    # ---------------------------------------------------------- objects
+    objects = []
+    defaults = {"mast": 40, "lighthouse": 20, "crane": 45, "chimney": 50, "water_tower": 25}
+
+    def inside(gx, gy):
+        return 0 <= gx < GRID and 0 <= gy < GRID
+
+    for tags, el in nodes:
+        gx, gy = tproj(el)
+        if not inside(gx, gy):
+            continue
+        mm = tags.get("man_made")
+        h = parse_num(tags.get("height"))
+        if tags.get("natural") == "tree":
+            objects.append(["tree", round(gx, 2), round(gy, 2), 0])
+        elif tags.get("amenity") == "fountain":
+            objects.append(["fountain", round(gx, 2), round(gy, 2), 0])
+        elif mm in ("tower", "mast"):
+            if tags.get("tower:type") in (None, "communication", "observation", "radio", "television"):
+                objects.append(["mast", round(gx, 2), round(gy, 2), h or defaults["mast"]])
+        elif mm in defaults:
+            objects.append([mm, round(gx, 2), round(gy, 2), h or defaults[mm]])
+    for tags, rings, _h, geoms in ways:
+        mm = tags.get("man_made")
+        if mm in defaults or mm == "tower":
+            if mm == "tower" and tags.get("tower:type") not in (None, "communication", "observation",
+                                                                 "radio", "television"):
+                continue
+            pts = [tproj(p) for p in geoms[0]]
+            gx = sum(p[0] for p in pts) / len(pts)
+            gy = sum(p[1] for p in pts) / len(pts)
+            if inside(gx, gy):
+                kind = "mast" if mm == "tower" else mm
+                objects.append([kind, round(gx, 2), round(gy, 2),
+                                parse_num(tags.get("height")) or defaults[kind]])
+        if tags.get("natural") == "tree_row":
+            for g in geoms:
+                pts = [tproj(p) for p in g]
+                for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+                    L = math.hypot(x1 - x0, y1 - y0)
+                    for i in range(int(L / 0.45) + 1):
+                        t = i * 0.45 / (L or 1)
+                        gx, gy = x0 + (x1 - x0) * t, y0 + (y1 - y0) * t
+                        if inside(gx, gy):
+                            objects.append(["tree", round(gx, 2), round(gy, 2), 0])
+    # construction sites get a crane
+    seen_cons = set()
+    for y in range(GRID):
+        for x in range(GRID):
+            if grid[y, x] == CONSTRUCTION and (x // 10, y // 10) not in seen_cons:
+                seen_cons.add((x // 10, y // 10))
+                objects.append(["crane", x + 0.5, y + 0.5, 40])
+
+    ferries = []
+    for tags, rings, _h, geoms in ways:
+        if tags.get("route") == "ferry":
+            for g in geoms:
+                pts = [[round(a, 2), round(b, 2)] for a, b in (tproj(p) for p in g)]
+                if len(pts) > 1:
+                    ferries.append(pts)
+
+    # renumber building ids compactly
+    used = sorted(set(int(v) for v in np.unique(bids)) - {0})
+    lut = np.zeros(len(buildings) + 1, np.int32)
+    for i, old in enumerate(used):
+        lut[old] = i + 1
+    new_bids = lut[bids]
+    blist = [None] + [buildings[old] for old in used]
+    heights = np.zeros((GRID, GRID), np.uint8)
+    for y in range(GRID):
+        for x in range(GRID):
+            b = new_bids[y, x]
+            if b:
+                heights[y, x] = int(min(255, round(blist[b]["lv"])))
+    return {"tiles": grid, "aux": aux, "heights": heights, "bids": new_bids,
+            "buildings": blist, "objects": objects, "ferries": ferries,
+            "roads": road_lines, "rails": rail_lines}
+
+
+# ------------------------------------------------------------------- save ---
+def save(fn, name, lat, lon, baked):
+    out = {"format": FORMAT, "name": name, "lat": lat, "lon": lon, "grid": GRID}
+    for k, v in baked.items():
+        out[k] = v.tolist() if hasattr(v, "tolist") else v
+    with open(fn, "w") as f:
+        json.dump(out, f, separators=(",", ":"))
+    print(f"    saved {os.path.basename(fn)}: {len(baked['buildings']) - 1} buildings, "
+          f"{len(baked['objects'])} objects, {len(baked['ferries'])} ferry routes", flush=True)
+
+
+def city_file(name):
+    return os.path.join(DATA_DIR, name.replace("/", "_").replace(" ", "_") + ".json")
+
+
+def fetch_city(name, lat, lon, force=False):
+    """Returns True if the network was used."""
+    os.makedirs(DATA_DIR, exist_ok=True)
+    os.makedirs(RAW_DIR, exist_ok=True)
+    fn = city_file(name)
+    raw = os.path.join(RAW_DIR, os.path.basename(fn))
+    if os.path.exists(fn) and not force:
+        print(f"  cached: {name}")
+        return False
+    print(f"  fetching {name} ...", flush=True)
+    half = GRID * TILE_M / 2
+    for attempt in range(6):
+        try:
+            osm, bbox = overpass_query(lat, lon, half)
+            break
+        except Exception as ex:  # rate limit / timeout: back off
+            wait = 30 * (attempt + 1)
+            print(f"    error ({ex}); retrying in {wait}s", flush=True)
+            time.sleep(wait)
+    else:
+        print(f"    giving up on {name}")
+        return True
+    print(f"    {len(osm.get('elements', []))} OSM elements; baking", flush=True)
+    with open(raw, "w") as f:
+        json.dump({"osm": osm, "bbox": bbox, "name": name, "lat": lat, "lon": lon}, f)
+    save(fn, name, lat, lon, bake(osm, bbox, lat))
+    return True
+
+
+def rebake_all():
+    """Re-run the baking step from cached raw OSM data (no network)."""
+    for raw in sorted(os.listdir(RAW_DIR)):
+        with open(os.path.join(RAW_DIR, raw)) as f:
+            r = json.load(f)
+        fn = os.path.join(DATA_DIR, raw)
+        if "name" not in r:
+            with open(fn) as f:
+                meta = json.load(f)
+            r.update(name=meta["name"], lat=meta["lat"], lon=meta["lon"])
+        print(f"  rebaking {r['name']}", flush=True)
+        save(fn, r["name"], r["lat"], r["lon"], bake(r["osm"], tuple(r["bbox"]), r["lat"]))
+
+
+def read_city_list():
+    out = []
+    with open(os.path.join(HERE, "cities.txt")) as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            name, lat, lon = [p.strip() for p in line.rsplit(",", 2)]
+            out.append((name, float(lat), float(lon)))
+    return out
+
+
+if __name__ == "__main__":
+    args = sys.argv[1:]
+    force = "--force" in args
+    args = [a for a in args if a != "--force"]
+    if "--rebake" in args:
+        rebake_all()
+    elif len(args) == 3:
+        fetch_city(args[0], float(args[1]), float(args[2]), force=True)
+    else:
+        for name, lat, lon in read_city_list():
+            if fetch_city(name, lat, lon, force):
+                time.sleep(5)  # be polite to the public Overpass server

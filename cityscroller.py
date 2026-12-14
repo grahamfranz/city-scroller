@@ -1,0 +1,2207 @@
+#!/usr/bin/env python3
+"""City Scroller: a screensaver that pans across isometric pixel-art renderings
+of real cities built from OpenStreetMap data (see fetch_cities.py).
+
+Works standalone (windowed / --fullscreen) or as an xfce4-screensaver /
+xscreensaver hack (draws into $XSCREENSAVER_WINDOW).
+
+    cityscroller.py                 windowed preview (N/Space = next city, Esc = quit)
+    cityscroller.py --fullscreen [--scale=3]
+    cityscroller.py --prerender     render & cache every city image, then exit
+    cityscroller.py --snapshot OUT.png [CITY] [--full]   render one view to a PNG
+"""
+import glob
+import json
+import math
+import os
+import random
+import sys
+import time
+import warnings
+
+warnings.filterwarnings("ignore")
+os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
+
+LOG = os.path.expanduser("~/.cache/city-scroller/saver.log")
+os.makedirs(os.path.dirname(LOG), exist_ok=True)
+_logf = open(LOG, "a", buffering=1)
+sys.stderr = _logf
+print(f"--- {time.ctime()} argv={sys.argv} XSCREENSAVER_WINDOW={os.environ.get('XSCREENSAVER_WINDOW')}",
+      file=_logf)
+
+_xwin = os.environ.get("XSCREENSAVER_WINDOW")
+if _xwin and "--window" not in sys.argv:
+    os.environ["SDL_WINDOWID"] = str(int(_xwin, 0))
+
+import pygame  # noqa: E402
+
+DATA_DIR = os.path.expanduser("~/.local/share/city-scroller/cities")
+CACHE_DIR = os.path.expanduser("~/.cache/city-scroller")
+RENDER_VERSION = 13
+
+TW, TH = 32, 16          # tile diamond size in base pixels
+HW, HH = TW // 2, TH // 2
+TOP_MARGIN = 260         # room above the map for tall towers
+EDGE = 10                # depth of the slab edge at the map border
+WATER_Z = -3
+BRIDGE_Z = 6
+
+(GRASS, WATER, PARK, FOREST, ROAD, HIGHWAY, RAIL, RES, COM, IND, CIVIC,
+ LU_RES, LU_COM, LU_IND, BEACH, PLAZA, PARKING, PITCH, POOL, PIER, CEMETERY,
+ CONSTRUCTION) = range(22)
+BUILDING = {RES, COM, IND, CIVIC}
+ROADLIKE = {ROAD, HIGHWAY}
+WATERY = {WATER}
+BRIDGE_FLAG = 4
+DIRS = ((1, 0), (-1, 0), (0, 1), (0, -1))
+
+
+# ---------------------------------------------------------------- colours ---
+def shade(c, f):
+    return tuple(max(0, min(255, int(v * f))) for v in c[:3])
+
+
+def mix(a, b, t):
+    return tuple(int(a[i] + (b[i] - a[i]) * t) for i in range(3))
+
+
+GRASS_C = [(86, 140, 62), (80, 132, 58), (92, 146, 66)]
+PARK_C = [(74, 150, 60), (68, 142, 56)]
+LURES_C = (96, 142, 70)
+LUCOM_C = (150, 150, 140)
+LUIND_C = (140, 124, 96)
+DIRT = (118, 88, 58)
+DIRT_D = (84, 62, 42)
+WATER_C = (40, 92, 168)
+WATER_L = (70, 128, 200)
+SAND = (214, 196, 140)
+ASPHALT = (74, 74, 78)
+ASPHALT_HW = (64, 64, 70)
+SIDEWALK = (172, 170, 162)
+PLAZA_C = (184, 176, 160)
+GRAVEL = (128, 112, 96)
+
+RES_WALLS = [(232, 222, 196), (214, 200, 170), (236, 236, 228), (200, 176, 140),
+             (226, 210, 170), (190, 200, 210)]
+RES_ROOFS = [(168, 64, 48), (140, 52, 40), (96, 84, 80), (120, 70, 50), (80, 96, 120),
+             (150, 90, 60)]
+BRICK = [(160, 82, 62), (178, 104, 76), (140, 76, 64), (196, 150, 112), (150, 136, 120)]
+STONE = [(222, 216, 200), (206, 196, 176), (232, 228, 220), (214, 190, 150), (200, 170, 130)]
+COM_WALLS = [(112, 148, 182), (88, 124, 160), (150, 160, 170), (120, 160, 160),
+             (176, 168, 150), (96, 110, 130), (190, 186, 176), (70, 96, 120)]
+IND_WALLS = [(176, 160, 128), (150, 144, 136), (168, 150, 110), (130, 130, 124),
+             (180, 120, 90)]
+CIVIC_ROOFS = [(96, 160, 140), (90, 140, 128), (150, 60, 50), (110, 110, 120)]
+AWNINGS = [(200, 50, 50), (40, 110, 60), (40, 70, 140), (220, 170, 40), (120, 40, 90)]
+CAR_COLORS = [(220, 40, 40), (240, 240, 240), (40, 80, 200), (240, 200, 40),
+              (30, 30, 30), (60, 160, 80), (200, 200, 210)]
+
+
+# ------------------------------------------------------------- projection ---
+class Proj:
+    def __init__(self, n):
+        self.n = n
+        self.ox = n * HW
+        self.oy = TOP_MARGIN
+
+    def __call__(self, gx, gy, z=0.0):
+        return (self.ox + (gx - gy) * HW, self.oy + (gx + gy) * HH - z)
+
+    def size(self):
+        return (self.n * TW, self.oy + self.n * TH + EDGE + 2)
+
+
+ROAD_W = {1: 0.24, 2: 0.32, 3: 0.44}
+CIRC = [(math.cos(i * math.pi / 6), math.sin(i * math.pi / 6)) for i in range(12)]
+
+
+def clip_polyline(pts, n, m=0.35):
+    """Clip a polyline to the map square [m, n-m]."""
+    return clip_box(pts, m, m, n - m, n - m)
+
+
+def clip_box(pts, bx0, by0, bx1, by1):
+    """Clip a polyline to a box (Liang-Barsky per segment); returns pieces."""
+    out, cur = [], []
+    for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+        t0, t1 = 0.0, 1.0
+        dx, dy = x1 - x0, y1 - y0
+        ok = True
+        for pp, q in ((-dx, x0 - bx0), (dx, bx1 - x0), (-dy, y0 - by0), (dy, by1 - y0)):
+            if pp == 0:
+                if q < 0:
+                    ok = False
+                    break
+            else:
+                r = q / pp
+                if pp < 0:
+                    t0 = max(t0, r)
+                else:
+                    t1 = min(t1, r)
+        if not ok or t0 > t1:
+            if len(cur) > 1:
+                out.append(cur)
+            cur = []
+            continue
+        a = (x0 + dx * t0, y0 + dy * t0)
+        b = (x0 + dx * t1, y0 + dy * t1)
+        a = (x0, y0) if t0 == 0 else a
+        b = (x1, y1) if t1 == 1 else b
+        if not cur:
+            cur = [a, b]
+        elif cur[-1] == a:
+            cur.append(b)
+        else:
+            if len(cur) > 1:
+                out.append(cur)
+            cur = [a, b]
+    if len(cur) > 1:
+        out.append(cur)
+    return [[tuple(q) for q in c] for c in out]
+
+
+def junctions(road_lines):
+    """Vertices where three or more street ends meet -> (degree, max half-width, max class)."""
+    deg = {}
+    for rc, pts in road_lines:
+        for i, q in enumerate(pts):
+            d = deg.setdefault(tuple(q), [0, 0.0, 0])
+            d[0] += 1 if i in (0, len(pts) - 1) else 2
+            d[1] = max(d[1], ROAD_W[rc])
+            d[2] = max(d[2], rc)
+    return {k: tuple(v) for k, v in deg.items() if v[0] >= 3}
+
+
+def level_px(lv):
+    lv = max(1.0, float(lv))
+    if lv <= 15:
+        return 4 + lv * 3.0
+    return 49 + (lv - 15) * 1.7 if lv < 80 else min(230, 159 + (lv - 80) * 0.8)
+
+
+# --------------------------------------------------------------- renderer ---
+class CityRenderer:
+    def __init__(self, data):
+        self.name = data["name"]
+        self.n = data["grid"]
+        self.t = data["tiles"]
+        self.aux = data.get("aux") or [[0] * self.n for _ in range(self.n)]
+        self.h = data["heights"]
+        self.bids = data.get("bids")
+        self.brecs = data.get("buildings")
+        self.objects = data.get("objects", [])
+        self.p = Proj(self.n)
+        self.rng = random.Random(self.name)
+        self.road_lines = []
+        for rc, pts in data.get("roads") or []:
+            for piece in clip_polyline(pts, self.n):
+                self.road_lines.append((rc, piece))
+        self.rail_lines = [pc for pts in data.get("rails") or [] for pc in clip_polyline(pts, self.n)]
+        self.junctions = junctions(self.road_lines)
+        # spatial index of road segments by tile, for keeping trees off the asphalt
+        self.seg_index = {}
+        for rc, pts in self.road_lines:
+            for a, b in zip(pts, pts[1:]):
+                for tx in range(int(min(a[0], b[0])) - 1, int(max(a[0], b[0])) + 2):
+                    for ty in range(int(min(a[1], b[1])) - 1, int(max(a[1], b[1])) + 2):
+                        self.seg_index.setdefault((tx, ty), []).append((a, b, ROAD_W[rc], rc))
+        self.rail_index = {}
+        for pts in self.rail_lines:
+            for a, b in zip(pts, pts[1:]):
+                for tx in range(int(min(a[0], b[0])) - 1, int(max(a[0], b[0])) + 2):
+                    for ty in range(int(min(a[1], b[1])) - 1, int(max(a[1], b[1])) + 2):
+                        self.rail_index.setdefault((tx, ty), []).append((a, b))
+
+    def tile(self, x, y, default=None):
+        if 0 <= x < self.n and 0 <= y < self.n:
+            return self.t[y][x]
+        return default
+
+    def auxv(self, x, y):
+        if 0 <= x < self.n and 0 <= y < self.n:
+            return self.aux[y][x]
+        return 0
+
+    def is_bridge(self, x, y):
+        return self.tile(x, y) in (ROAD, RAIL) and self.auxv(x, y) & BRIDGE_FLAG
+
+    # ---- primitives
+    def sub(self, s, x, y, z, color, x0, y0, x1, y1):
+        p = self.p
+        pts = [p(x + x0, y + y0, z), p(x + x1, y + y0, z), p(x + x1, y + y1, z), p(x + x0, y + y1, z)]
+        pygame.draw.polygon(s, color, pts)
+        return pts
+
+    def diamond(self, s, x, y, z, color):
+        return self.sub(s, x, y, z, color, 0, 0, 1, 1)
+
+    def line(self, s, color, a, b, z=0, w=1):
+        pygame.draw.line(s, color, self.p(*a, z), self.p(*b, z), w)
+
+    def quad(self, s, pts, color):
+        pygame.draw.polygon(s, color, pts)
+
+    def speckle(self, s, x, y, z, colors, count):
+        rng = self.rng
+        for _ in range(count):
+            sx, sy = self.p(x + rng.random(), y + rng.random(), z)
+            s.set_at((int(sx), int(sy)), rng.choice(colors))
+
+    def tree(self, s, sx, sy, big=1.0, dark=False):
+        rng = self.rng
+        r = int(3 * big + rng.random() * 1.5)
+        sx, sy = int(sx), int(sy)
+        pygame.draw.line(s, (90, 60, 36), (sx, sy), (sx, sy - 2))
+        base = (40, 104, 44) if not dark else (30, 86, 40)
+        base = mix(base, (70, 120, 40), rng.random() * 0.4)
+        cy = sy - 2 - r
+        pygame.draw.circle(s, shade(base, 0.6), (sx, cy + 1), r)
+        pygame.draw.circle(s, base, (sx, cy), r)
+        pygame.draw.circle(s, shade(base, 1.35), (sx - 1, cy - 1), max(1, r - 2))
+        s.set_at((sx - 2, cy - 2), shade(base, 1.6))
+
+    def stamp(self, s, depth, left, top, w, h, dval, draw):
+        """Draw via a temporary surface so the drawn pixels can also be written
+        to the depth map (used to hide cars/boats behind tall things)."""
+        key = (255, 0, 255)
+        tmp = pygame.Surface((w, h))
+        tmp.fill(key)
+        tmp.set_colorkey(key)
+        self.p.ox -= left
+        self.p.oy -= top
+        try:
+            draw(tmp)
+        finally:
+            self.p.ox += left
+            self.p.oy += top
+        s.blit(tmp, (left, top))
+        v = max(0, min(255, dval))
+        m = pygame.mask.from_surface(tmp)
+        depth.blit(m.to_surface(setcolor=(v, v, v, 255), unsetcolor=(0, 0, 0, 0)), (left, top))
+
+    def stamp_tile(self, s, depth, x, y, height_px, draw, pad=8):
+        left = int(self.p(x, y + 1)[0]) - pad
+        top = int(self.p(x, y)[1] - height_px) - 70
+        self.stamp(s, depth, left, top, TW + 2 * pad, int(height_px) + TH + 84, x + y + 1, draw)
+
+    # ======================================================= street network
+    def street_base(self, x, y):
+        """Ground under a road/rail tile: match the surroundings so the tile grid
+        doesn't show around the (smooth) street ribbon."""
+        votes = {}
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                t = self.tile(x + dx, y + dy)
+                if t is None or t in (ROAD, RAIL):
+                    continue
+                if t in (PARK, FOREST, GRASS, LU_RES, CEMETERY, PITCH):
+                    k = "green"
+                elif t == LU_IND or t == IND or t == CONSTRUCTION:
+                    k = "ind"
+                else:
+                    k = "paved"
+                votes[k] = votes.get(k, 0) + 1
+        k = max(votes, key=votes.get) if votes else "paved"
+        return {"green": GRASS_C[0], "ind": LUIND_C, "paved": (166, 164, 156)}[k]
+
+    def disc(self, s, gx, gy, r, color, z=0):
+        p = self.p
+        pygame.draw.polygon(s, color, [p(gx + r * CIRC[i][0], gy + r * CIRC[i][1], z) for i in range(12)])
+
+    def ribbon(self, s, pts, w, color, z=0, caps=True):
+        p = self.p
+        for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+            dx, dy = x1 - x0, y1 - y0
+            L = math.hypot(dx, dy)
+            if L < 1e-6:
+                continue
+            nx, ny = -dy / L * w, dx / L * w
+            pygame.draw.polygon(s, color, [p(x0 + nx, y0 + ny, z), p(x1 + nx, y1 + ny, z),
+                                           p(x1 - nx, y1 - ny, z), p(x0 - nx, y0 - ny, z)])
+        if caps:
+            for (gx, gy) in pts:
+                self.disc(s, gx, gy, w, color, z)
+
+    def dashes(self, s, pts, off, on, period, color, trim, z=0):
+        """Dashed (or solid when on >= period) line along a polyline, offset
+        sideways by `off`, skipping `trim` around junction vertices."""
+        p = self.p
+        dist = 0.0
+        for i, ((x0, y0), (x1, y1)) in enumerate(zip(pts, pts[1:])):
+            dx, dy = x1 - x0, y1 - y0
+            L = math.hypot(dx, dy)
+            if L < 1e-6:
+                continue
+            ux, uy = dx / L, dy / L
+            ox, oy = -uy * off, ux * off
+            a0 = trim if tuple(pts[i]) in self.junctions else 0.0
+            a1 = L - (trim if tuple(pts[i + 1]) in self.junctions else 0.0)
+            if a1 > a0:
+                if on >= period:
+                    spans = [(a0, a1)]
+                else:
+                    spans = []
+                    k = math.floor((dist + a0) / period)
+                    while k * period - dist < a1:
+                        st = max(a0, k * period - dist)
+                        en = min(a1, k * period + on - dist)
+                        if en > st:
+                            spans.append((st, en))
+                        k += 1
+                for st, en in spans:
+                    pygame.draw.line(s, color, p(x0 + ux * st + ox, y0 + uy * st + oy, z),
+                                     p(x0 + ux * en + ox, y0 + uy * en + oy, z))
+            dist += L
+
+    def draw_network(self, s):
+        roads = self.road_lines
+        # rail beds first (roads cross over them)
+        for pts in self.rail_lines:
+            self.ribbon(s, pts, 0.2, GRAVEL)
+        for pts in self.rail_lines:
+            self.ties(s, pts)
+            for off in (-0.07, 0.07):
+                self.dashes(s, pts, off, 1, 1, (190, 190, 196), 0)
+        # sidewalks, then asphalt, then markings
+        for rc, pts in roads:
+            if rc < 3:
+                self.ribbon(s, pts, ROAD_W[rc] + 0.12, SIDEWALK)
+        for rc, pts in sorted(roads, key=lambda r: r[0]):
+            self.ribbon(s, pts, ROAD_W[rc], ASPHALT_HW if rc == 3 else ASPHALT)
+        white, yellow = (220, 220, 210), (226, 192, 60)
+        for rc, pts in roads:
+            trim = ROAD_W[rc] + 0.15
+            if rc == 1:
+                self.dashes(s, pts, 0, 0.2, 0.45, white, trim)
+            elif rc == 2:
+                self.dashes(s, pts, -0.035, 1, 1, yellow, trim)
+                self.dashes(s, pts, 0.035, 1, 1, yellow, trim)
+            else:
+                self.dashes(s, pts, 0, 1, 1, yellow, trim)
+                for off in (-0.22, 0.22):
+                    self.dashes(s, pts, off, 0.2, 0.5, white, trim)
+        # zebra crossings at junctions
+        at = {}
+        for rc, pts in roads:
+            for i, q in enumerate(pts):
+                if tuple(q) in self.junctions:
+                    at.setdefault(tuple(q), []).append((rc, pts, i))
+        for (jx, jy), (deg, wmax, rcmax) in self.junctions.items():
+            if rcmax >= 3 or deg < 3:
+                continue
+            for rc, pts, i in at.get((jx, jy), ()):
+                if True:
+                    for k in (i - 1, i + 1):
+                        if not 0 <= k < len(pts):
+                            continue
+                        dx, dy = pts[k][0] - jx, pts[k][1] - jy
+                        L = math.hypot(dx, dy)
+                        if L < wmax + 0.4:
+                            continue
+                        ux, uy = dx / L, dy / L
+                        nx, ny = -uy, ux
+                        w = ROAD_W[rc]
+                        b0 = wmax + 0.08
+                        o = -w + 0.05
+                        while o < w - 0.02:
+                            a = (jx + ux * b0 + nx * o, jy + uy * b0 + ny * o)
+                            b = (jx + ux * (b0 + 0.12) + nx * o, jy + uy * (b0 + 0.12) + ny * o)
+                            pygame.draw.line(s, white, self.p(*a), self.p(*b))
+                            o += 0.09
+
+    def ties(self, s, pts, z=0):
+        p = self.p
+        dist = 0.0
+        for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+            dx, dy = x1 - x0, y1 - y0
+            L = math.hypot(dx, dy)
+            if L < 1e-6:
+                continue
+            ux, uy = dx / L, dy / L
+            t = (0.2 - dist % 0.2) % 0.2
+            while t < L:
+                cx, cy = x0 + ux * t, y0 + uy * t
+                pygame.draw.line(s, (96, 70, 48), p(cx - uy * 0.13, cy + ux * 0.13, z),
+                                 p(cx + uy * 0.13, cy - ux * 0.13, z), 2)
+                t += 0.2
+            dist += L
+
+    def restore_bridges(self, s):
+        """Bridge tiles get water back under them (ribbons were drawn flat)."""
+        for y in range(self.n):
+            for x in range(self.n):
+                if self.is_bridge(x, y):
+                    self.ground(s, x, y)
+        for y in range(self.n):
+            for x in range(self.n):
+                if self.is_bridge(x + 1, y) or self.is_bridge(x, y + 1):
+                    if not self.is_bridge(x, y) and self.tile(x, y) not in (WATER, PIER):
+                        self.drop_faces(s, x, y)
+
+    def drop_faces(self, s, x, y):
+        p = self.p
+        for (dx, dy), ((ax, ay), (bx, by)), col in (((1, 0), ((1, 0), (1, 1)), DIRT_D),
+                                                     ((0, 1), ((0, 1), (1, 1)), DIRT)):
+            if self.is_bridge(x + dx, y + dy):
+                a, b = p(x + ax, y + ay, 0), p(x + bx, y + by, 0)
+                self.quad(s, [a, b, (b[0], b[1] - WATER_Z), (a[0], a[1] - WATER_Z)], col)
+
+    # ================================================================ ground
+    def ground(self, s, x, y):
+        t = self.t[y][x]
+        rng = self.rng
+        p = self.p
+        under_water = t == WATER or self.is_bridge(x, y) or t == PIER
+        if under_water:
+            self.diamond(s, x, y, WATER_Z, WATER_C)
+            for _ in range(2):
+                sx, sy = p(x + rng.uniform(.1, .9), y + rng.uniform(.1, .9), WATER_Z)
+                pygame.draw.line(s, WATER_L, (int(sx) - 2, int(sy)), (int(sx) + 1, int(sy)))
+            if t == PIER:
+                self.pier(s, x, y)
+            if t != WATER and not self.is_bridge(x, y):
+                pass
+            self.map_edge(s, x, y, WATER_Z, WATER_C)
+            return
+
+        c = None
+        if (t == ROAD and self.road_lines) or (t == RAIL and self.rail_lines):
+            c = self.street_base(x, y)
+        c = c or {PARK: rng.choice(PARK_C), FOREST: rng.choice(PARK_C), LU_COM: LUCOM_C,
+             LU_IND: LUIND_C, LU_RES: LURES_C, BEACH: SAND, PLAZA: PLAZA_C,
+             ROAD: SIDEWALK, RAIL: GRAVEL, COM: (150, 150, 146), IND: (136, 128, 112),
+             CIVIC: (170, 170, 160), PARKING: ASPHALT, PITCH: (84, 156, 64), POOL: (200, 200, 194),
+             CEMETERY: (78, 128, 62), CONSTRUCTION: (150, 118, 82)}.get(t) or rng.choice(GRASS_C)
+        self.diamond(s, x, y, 0, c)
+        if t in (GRASS, PARK, FOREST, LU_RES, RES, CEMETERY):
+            self.speckle(s, x, y, 0, [shade(c, 0.85), shade(c, 1.15)], 6)
+        elif t == PLAZA:
+            for i in (0.33, 0.66):
+                self.line(s, shade(c, 0.9), (x + i, y), (x + i, y + 1))
+                self.line(s, shade(c, 0.9), (x, y + i), (x + 1, y + i))
+        elif t in (LU_IND, IND, BEACH, LU_COM):
+            self.speckle(s, x, y, 0, [shade(c, 0.9), shade(c, 1.08)], 4)
+
+        # drops to water / map edge
+        for (dx, dy), ((ax, ay), (bx, by)), col in (((1, 0), ((1, 0), (1, 1)), DIRT_D),
+                                                     ((0, 1), ((0, 1), (1, 1)), DIRT)):
+            nb = self.tile(x + dx, y + dy)
+            water_nb = nb == WATER or nb == PIER or (nb is not None and self.is_bridge(x + dx, y + dy))
+            if nb is None or water_nb:
+                dd = EDGE if nb is None else -WATER_Z
+                a, b = p(x + ax, y + ay, 0), p(x + bx, y + by, 0)
+                self.quad(s, [a, b, (b[0], b[1] + dd), (a[0], a[1] + dd)], col)
+                if t != BEACH:
+                    pygame.draw.line(s, shade(c, 0.72), a, b)
+
+        if t == ROAD and not self.road_lines:
+            self.road(s, x, y)
+        elif t == RAIL and not self.rail_lines:
+            self.rail(s, x, y, 0)
+        elif t == PARKING:
+            self.parking(s, x, y)
+        elif t == PITCH:
+            self.pitch_tile(s, x, y)
+        elif t == POOL:
+            self.pool(s, x, y)
+        elif t == CEMETERY:
+            for i in range(4):
+                for j in range(4):
+                    if rng.random() < 0.8:
+                        sx, sy = p(x + 0.15 + i * 0.23, y + 0.15 + j * 0.23)
+                        s.fill((176, 176, 170), (int(sx), int(sy) - 2, 1, 2))
+                        s.set_at((int(sx) + 1, int(sy) - 1), (110, 110, 106))
+        elif t == CONSTRUCTION:
+            self.speckle(s, x, y, 0, [(120, 92, 62), (170, 140, 100)], 8)
+            if rng.random() < 0.3:
+                self.line(s, (110, 84, 56), (x + 0.2, y + 0.3), (x + 0.8, y + 0.3))
+
+    def map_edge(self, s, x, y, z, c):
+        p = self.p
+        for (dx, dy), ((ax, ay), (bx, by)), col in (((1, 0), ((1, 0), (1, 1)), DIRT_D),
+                                                     ((0, 1), ((0, 1), (1, 1)), DIRT)):
+            if self.tile(x + dx, y + dy) is None:
+                a, b = p(x + ax, y + ay, z), p(x + bx, y + by, z)
+                dd = EDGE + z
+                self.quad(s, [a, b, (b[0], b[1] + dd), (a[0], a[1] + dd)], shade(c, 0.6))
+
+    # ---- roads
+    def road_conn(self, x, y):
+        conn = set()
+        for d in DIRS:
+            nb = self.tile(x + d[0], y + d[1])
+            if nb is None or nb in ROADLIKE:
+                conn.add(d)
+        return conn
+
+    def road_surface(self, s, x, y, z):
+        """Asphalt band(s) and markings for a road tile at height z."""
+        rc = self.auxv(x, y) & 3 or 1
+        conn = self.road_conn(x, y)
+        hw = {1: 0.30, 2: 0.36, 3: 0.43}[rc]
+        a0, a1 = 0.5 - hw, 0.5 + hw
+        asph = ASPHALT_HW if rc == 3 else ASPHALT
+        self.sub(s, x, y, z, asph, a0, a0, a1, a1)
+        arms = {(1, 0): (a1, a0, 1, a1), (-1, 0): (0, a0, a0, a1),
+                (0, 1): (a0, a1, a1, 1), (0, -1): (a0, 0, a1, a0)}
+        for d in conn:
+            self.sub(s, x, y, z, asph, *arms[d])
+
+        white = (220, 220, 210)
+        yellow = (226, 192, 60)
+        straight_x = conn >= {(1, 0), (-1, 0)} and not ({(0, 1), (0, -1)} & conn)
+        straight_y = conn >= {(0, 1), (0, -1)} and not ({(1, 0), (-1, 0)} & conn)
+        # part of a wide (multi-tile) road? then no crossings / centre lines
+        wide = any(self.tile(x + ax, y + ay) in ROADLIKE and self.tile(x + bx, y + by) in ROADLIKE
+                   and self.tile(x + ax + bx, y + ay + by) in ROADLIKE
+                   for (ax, ay), (bx, by) in (((1, 0), (0, 1)), ((1, 0), (0, -1)),
+                                              ((-1, 0), (0, 1)), ((-1, 0), (0, -1))))
+        inter = len(conn) >= 3 and not wide
+        if wide:
+            # merge with neighbours into one carriageway: fill the full tile
+            self.sub(s, x, y, z, asph, 0, 0, 1, 1)
+            for d, (u0, v0, u1, v1) in (((1, 0), (1, 0, 1, 1)), ((-1, 0), (0, 0, 0, 1)),
+                                        ((0, 1), (0, 1, 1, 1)), ((0, -1), (0, 0, 1, 0))):
+                if d not in conn:
+                    self.line(s, SIDEWALK, (x + u0, y + v0), (x + u1, y + v1), z, 3)
+            # lane dashes along the dominant direction
+            if conn >= {(1, 0), (-1, 0)}:
+                self.line(s, (210, 210, 200), (x + 0.2, y + 0.5), (x + 0.55, y + 0.5), z)
+            elif conn >= {(0, 1), (0, -1)}:
+                self.line(s, (210, 210, 200), (x + 0.5, y + 0.2), (x + 0.5, y + 0.55), z)
+            return
+
+        def centre(u0, v0, u1, v1):
+            if rc == 1:
+                self.line(s, white, (x + u0, y + v0), (x + u0 + (u1 - u0) * 0.45, y + v0 + (v1 - v0) * 0.45), z)
+            elif rc == 2:
+                ox, oy = (0, 0.035) if v0 == v1 else (0.035, 0)
+                self.line(s, yellow, (x + u0 - ox, y + v0 - oy), (x + u1 - ox, y + v1 - oy), z)
+                self.line(s, yellow, (x + u0 + ox, y + v0 + oy), (x + u1 + ox, y + v1 + oy), z)
+            else:
+                for off in (-0.2, 0.2):
+                    ox, oy = (0, off) if v0 == v1 else (off, 0)
+                    self.line(s, white, (x + u0 + ox, y + v0 + oy),
+                              (x + u0 + ox + (u1 - u0) * 0.4, y + v0 + oy + (v1 - v0) * 0.4), z)
+                self.line(s, yellow, (x + u0, y + v0), (x + u1, y + v1), z)
+
+        if straight_x:
+            centre(0.0, 0.5, 1.0, 0.5)
+        elif straight_y:
+            centre(0.5, 0.0, 0.5, 1.0)
+        else:
+            for d in conn:
+                if d == (1, 0):
+                    centre(a1, 0.5, 1.0, 0.5)
+                elif d == (-1, 0):
+                    centre(0.0, 0.5, a0, 0.5)
+                elif d == (0, 1):
+                    centre(0.5, a1, 0.5, 1.0)
+                else:
+                    centre(0.5, 0.0, 0.5, a0)
+        if inter and rc < 3 and z == 0:
+            # zebra crossings on each approach
+            for d in conn:
+                for k in range(int(hw * 2 / 0.09)):
+                    w = a0 + 0.05 + k * 0.09
+                    if w > a1 - 0.03:
+                        break
+                    if d[1] == 0:
+                        u = a1 + 0.03 if d[0] > 0 else a0 - 0.13
+                        self.line(s, white, (x + u, y + w), (x + u + 0.1, y + w), z)
+                    else:
+                        v = a1 + 0.03 if d[1] > 0 else a0 - 0.13
+                        self.line(s, white, (x + w, y + v), (x + w, y + v + 0.1), z)
+
+    def road(self, s, x, y):
+        # sidewalk speckle + kerb line, then asphalt
+        self.speckle(s, x, y, 0, [(158, 156, 150), (186, 184, 176)], 3)
+        self.road_surface(s, x, y, 0)
+
+    def rail(self, s, x, y, z):
+        nb = [d for d in DIRS if self.tile(x + d[0], y + d[1]) == RAIL]
+        horiz = any(d[1] == 0 for d in nb) or not nb
+        vert = any(d[0] == 0 for d in nb)
+        tie, steel = (96, 70, 48), (190, 190, 196)
+        if z:
+            self.diamond(s, x, y, z, GRAVEL)
+        if horiz:
+            for i in range(5):
+                u = 0.1 + i * 0.2
+                self.line(s, tie, (x + u, y + 0.3), (x + u, y + 0.7), z, 2)
+            for v in (0.4, 0.6):
+                self.line(s, steel, (x, y + v), (x + 1, y + v), z)
+        if vert:
+            for i in range(5):
+                v = 0.1 + i * 0.2
+                self.line(s, tie, (x + 0.3, y + v), (x + 0.7, y + v), z, 2)
+            for u in (0.4, 0.6):
+                self.line(s, steel, (x + u, y), (x + u, y + 1), z)
+
+    def bridge(self, s, x, y):
+        if self.road_lines or self.rail_lines:
+            return self.bridge_ribbon(s, x, y)
+        return self.bridge_tile(s, x, y)
+
+    def bridge_ribbon(self, s, x, y):
+        """Raised deck following the real street line, clipped to this tile."""
+        p = self.p
+        z = BRIDGE_Z
+        box = (x - 0.001, y - 0.001, x + 1.001, y + 1.001)
+        roads = [(rc, pc) for a, b, w, rc in self.seg_index.get((x, y), ())
+                 for pc in clip_box([a, b], *box)]
+        rails = [pc for a, b in self.rail_index.get((x, y), ()) for pc in clip_box([a, b], *box)]
+        if not roads and not rails:
+            return
+        # support pillar
+        cx, cy = p(x + 0.5, y + 0.5, WATER_Z)
+        s.fill((96, 92, 86), (int(cx) - 2, int(cy) - (z - WATER_Z), 4, z - WATER_Z))
+        deck = (120, 116, 110)
+        for rc, pc in roads:
+            self.ribbon(s, pc, ROAD_W[rc] + 0.14, shade(deck, 0.6), z - 2, caps=False)
+        for pc in rails:
+            self.ribbon(s, pc, 0.24, shade(deck, 0.6), z - 2, caps=False)
+        for rc, pc in roads:
+            self.ribbon(s, pc, ROAD_W[rc] + 0.14, deck, z, caps=False)
+        for pc in rails:
+            self.ribbon(s, pc, 0.24, deck, z, caps=False)
+            self.ties(s, pc, z)
+            for off in (-0.07, 0.07):
+                self.dashes(s, pc, off, 1, 1, (190, 190, 196), 0, z)
+        for rc, pc in roads:
+            self.ribbon(s, pc, ROAD_W[rc], ASPHALT_HW if rc == 3 else ASPHALT, z, caps=False)
+            if rc == 2:
+                self.dashes(s, pc, 0, 1, 1, (226, 192, 60), 0, z)
+            else:
+                self.dashes(s, pc, 0, 0.2, 0.45, (220, 220, 210), 0, z)
+        rail_c = (214, 214, 208)
+        for rc, pc in roads:
+            for off in (-(ROAD_W[rc] + 0.12), ROAD_W[rc] + 0.12):
+                self.dashes(s, pc, off, 1, 1, rail_c, 0, z + 2)
+        for pc in rails:
+            for off in (-0.22, 0.22):
+                self.dashes(s, pc, off, 1, 1, rail_c, 0, z + 2)
+
+    def bridge_tile(self, s, x, y):
+        """Raised deck over water; called in the object pass."""
+        p = self.p
+        z = BRIDGE_Z
+        is_rail = self.t[y][x] == RAIL
+        deck = (120, 116, 110)
+        # pier below the deck
+        cx, cy = p(x + 0.5, y + 0.5, WATER_Z)
+        s.fill((96, 92, 86), (int(cx) - 2, int(cy) - (z - WATER_Z), 4, z - WATER_Z))
+        top = self.diamond(s, x, y, z, deck)
+        # deck sides
+        for (dx, dy), ((ax, ay), (bx, by)), f in (((1, 0), ((1, 0), (1, 1)), 0.6),
+                                                   ((0, 1), ((0, 1), (1, 1)), 0.8)):
+            nb = self.tile(x + dx, y + dy)
+            if not (nb is not None and self.is_bridge(x + dx, y + dy)):
+                a, b = p(x + ax, y + ay, z), p(x + bx, y + by, z)
+                self.quad(s, [a, b, (b[0], b[1] + 3), (a[0], a[1] + 3)], shade(deck, f))
+        if is_rail:
+            self.rail(s, x, y, z)
+        else:
+            self.road_surface(s, x, y, z)
+        # railings along the sides that are not continuing as bridge/road
+        rail_c = (210, 210, 205)
+        for d, (u0, v0, u1, v1) in (((1, 0), (1, 0, 1, 1)), ((-1, 0), (0, 0, 0, 1)),
+                                    ((0, 1), (0, 1, 1, 1)), ((0, -1), (0, 0, 1, 0))):
+            nb = self.tile(x + d[0], y + d[1])
+            if nb is None or nb in ROADLIKE or nb == RAIL:
+                continue
+            a = p(x + u0, y + v0, z + 2)
+            b = p(x + u1, y + v1, z + 2)
+            pygame.draw.line(s, rail_c, a, b)
+            for k in range(4):
+                t = (k + 0.5) / 4
+                q = (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t)
+                pygame.draw.line(s, shade(rail_c, 0.7), q, (q[0], q[1] + 2))
+
+    def parking(self, s, x, y):
+        rng = self.rng
+        line_c = (200, 200, 190)
+        for d, (u0, v0, u1, v1) in (((1, 0), (1, 0, 1, 1)), ((-1, 0), (0, 0, 0, 1)),
+                                    ((0, 1), (0, 1, 1, 1)), ((0, -1), (0, 0, 1, 0))):
+            if self.tile(x + d[0], y + d[1]) not in (PARKING, ROAD):
+                self.line(s, SIDEWALK, (x + u0, y + v0), (x + u1, y + v1), 0, 2)
+        for row in ((0.08, 0.36), (0.64, 0.92)):
+            for k in range(7):
+                u = 0.1 + k * 0.13
+                self.line(s, line_c, (x + u, y + row[0]), (x + u, y + row[1]))
+                if k < 6 and rng.random() < 0.6:
+                    sx, sy = self.p(x + u + 0.065, y + (row[0] + row[1]) / 2)
+                    col = rng.choice(CAR_COLORS)
+                    s.fill(col, (int(sx) - 1, int(sy) - 2, 3, 2))
+                    s.fill(shade(col, 0.6), (int(sx) - 1, int(sy), 3, 1))
+
+    def pitch_tile(self, s, x, y):
+        a = self.auxv(x, y)
+        p = self.p
+        same = lambda d: self.tile(x + d[0], y + d[1]) == PITCH and self.auxv(x + d[0], y + d[1]) == a
+        white = (236, 236, 230)
+        if a in (0, 1, 4):           # grass fields: mowing stripes
+            self.sub(s, x, y, 0, (96, 170, 72), 0, 0, 0.5, 1)
+            self.sub(s, x, y, 0, (84, 154, 64), 0.5, 0, 1, 1)
+        elif a == 2:                 # tennis
+            surf = (64, 132, 104) if (x // 3 + y // 3) % 3 else (184, 96, 64)
+            self.diamond(s, x, y, 0, shade(surf, 0.85))
+            self.sub(s, x, y, 0, surf, 0.12, 0.22, 0.88, 0.78)
+            pts = [p(x + 0.12, y + 0.22), p(x + 0.88, y + 0.22), p(x + 0.88, y + 0.78), p(x + 0.12, y + 0.78)]
+            pygame.draw.lines(s, white, True, pts)
+            self.line(s, white, (x + 0.3, y + 0.5), (x + 0.7, y + 0.5))
+            self.line(s, (40, 40, 40), (x + 0.5, y + 0.16), (x + 0.5, y + 0.84))
+            return
+        elif a == 3:                 # hard courts
+            self.diamond(s, x, y, 0, (186, 116, 72))
+            self.sub(s, x, y, 0, (60, 100, 150), 0.15, 0.15, 0.85, 0.85)
+        elif a == 5:                 # running track
+            self.diamond(s, x, y, 0, (176, 82, 60))
+            for v in (0.25, 0.5, 0.75):
+                self.line(s, (214, 150, 130), (x, y + v), (x + 1, y + v))
+            return
+        for d, (u0, v0, u1, v1) in (((1, 0), (1, 0, 1, 1)), ((-1, 0), (0, 0, 0, 1)),
+                                    ((0, 1), (0, 1, 1, 1)), ((0, -1), (0, 0, 1, 0))):
+            if not same(d):
+                k = 0.06
+                uu0, uu1 = (u0 - k if u0 else u0 + k), (u1 - k if u1 else u1 + k)
+                vv0, vv1 = (v0 - k if v0 else v0 + k), (v1 - k if v1 else v1 + k)
+                self.line(s, white, (x + uu0, y + vv0), (x + uu1, y + vv1))
+
+    def pitch_overlays(self, s):
+        """Centre circles / baseball diamonds, drawn once per pitch area."""
+        seen = set()
+        p = self.p
+        for y in range(self.n):
+            for x in range(self.n):
+                if self.t[y][x] != PITCH or (x, y) in seen:
+                    continue
+                a = self.aux[y][x]
+                comp, stack = [], [(x, y)]
+                seen.add((x, y))
+                while stack:
+                    cx, cy = stack.pop()
+                    comp.append((cx, cy))
+                    for dx, dy in DIRS:
+                        nx, ny = cx + dx, cy + dy
+                        if (nx, ny) not in seen and self.tile(nx, ny) == PITCH and self.aux[ny][nx] == a:
+                            seen.add((nx, ny))
+                            stack.append((nx, ny))
+                if len(comp) < 4:
+                    continue
+                mx = sum(c[0] for c in comp) / len(comp) + 0.5
+                my = sum(c[1] for c in comp) / len(comp) + 0.5
+                xs = [c[0] for c in comp]
+                ys = [c[1] for c in comp]
+                white = (236, 236, 230)
+                if a in (0, 1):
+                    r = min(1.2, 0.18 * min(max(xs) - min(xs) + 1, max(ys) - min(ys) + 1))
+                    pts = [p(mx + r * math.cos(t), my + r * math.sin(t)) for t in
+                           [i * math.pi / 10 for i in range(20)]]
+                    pygame.draw.lines(s, white, True, pts)
+                    if max(xs) - min(xs) >= max(ys) - min(ys):
+                        self.line(s, white, (mx, min(ys) + 0.06), (mx, max(ys) + 0.94))
+                    else:
+                        self.line(s, white, (min(xs) + 0.06, my), (max(xs) + 0.94, my))
+                elif a == 4:
+                    r = min(1.6, 0.3 * math.sqrt(len(comp)))
+                    dirt = (190, 140, 90)
+                    pts = [p(mx, my - r), p(mx + r, my), p(mx, my + r), p(mx - r, my)]
+                    pygame.draw.polygon(s, dirt, pts)
+                    r2 = r * 0.55
+                    pygame.draw.polygon(s, (96, 170, 72), [p(mx, my - r2), p(mx + r2, my), p(mx, my + r2),
+                                                           p(mx - r2, my)])
+                    for q in (p(mx, my - r * 0.78), p(mx + r * 0.78, my), p(mx, my + r * 0.78),
+                              p(mx - r * 0.78, my)):
+                        s.fill(white, (int(q[0]), int(q[1]), 2, 1))
+
+    def pool(self, s, x, y):
+        same = lambda d: self.tile(x + d[0], y + d[1]) == POOL
+        x0 = 0.0 if same((-1, 0)) else 0.15
+        x1 = 1.0 if same((1, 0)) else 0.85
+        y0 = 0.0 if same((0, -1)) else 0.15
+        y1 = 1.0 if same((0, 1)) else 0.85
+        self.sub(s, x, y, -1, (70, 180, 214), x0, y0, x1, y1)
+        for _ in range(2):
+            sx, sy = self.p(x + self.rng.uniform(x0 + .1, x1 - .1), y + self.rng.uniform(y0 + .1, y1 - .1), -1)
+            pygame.draw.line(s, (170, 230, 245), (int(sx) - 1, int(sy)), (int(sx) + 1, int(sy)))
+
+    def pier(self, s, x, y):
+        p = self.p
+        z = 1
+        wood = (146, 110, 74)
+        for (dx, dy), ((ax, ay), (bx, by)), f in (((1, 0), ((1, 0), (1, 1)), 0.55),
+                                                   ((0, 1), ((0, 1), (1, 1)), 0.7)):
+            if self.tile(x + dx, y + dy) != PIER:
+                a, b = p(x + ax, y + ay, z), p(x + bx, y + by, z)
+                self.quad(s, [a, b, (b[0], b[1] + 4), (a[0], a[1] + 4)], shade(wood, f))
+        self.diamond(s, x, y, z, wood)
+        for i in range(1, 5):
+            self.line(s, shade(wood, 0.8), (x + i * 0.2, y), (x + i * 0.2, y + 1), z)
+
+    # ============================================================ buildings
+    def components(self):
+        """Group building tiles into buildings: by OSM id when available,
+        otherwise by adjacent tiles of the same zone and height."""
+        n = self.n
+        comp = [[-1] * n for _ in range(n)]
+        info = []
+        bids = self.bids
+        for y in range(n):
+            for x in range(n):
+                t = self.t[y][x]
+                if t not in BUILDING or comp[y][x] >= 0:
+                    continue
+                key = (bids[y][x] if bids else 0) or (t, self.h[y][x])
+                cid = len(info)
+                stack = [(x, y)]
+                comp[y][x] = cid
+                tiles = []
+                while stack:
+                    cx, cy = stack.pop(0)
+                    tiles.append((cx, cy))
+                    if len(tiles) >= 12 and not (bids and bids[y][x]):
+                        continue
+                    for dx, dy in DIRS:
+                        nx, ny = cx + dx, cy + dy
+                        if 0 <= nx < n and 0 <= ny < n and comp[ny][nx] < 0 and \
+                                self.t[ny][nx] in BUILDING and \
+                                ((bids[ny][nx] if bids else 0) or (self.t[ny][nx], self.h[ny][nx])) == key:
+                            comp[ny][nx] = cid
+                            stack.append((nx, ny))
+                rec = self.brecs[bids[y][x]] if (bids and self.brecs and bids[y][x]) else None
+                info.append(self.describe(t, self.h[y][x], tiles, rec, cid))
+        return comp, info
+
+    def describe(self, zone, h, tiles, rec, cid):
+        rng = random.Random(f"{self.name}:{cid}")
+        b = {"zone": zone, "tiles": tiles, "size": len(tiles)}
+        xs = [t[0] for t in tiles]
+        ys = [t[1] for t in tiles]
+        b["bbox"] = (min(xs), min(ys), max(xs), max(ys))
+        b["rect"] = (max(xs) - min(xs) + 1) * (max(ys) - min(ys) + 1) == len(tiles)
+        b["last"] = max(tiles, key=lambda t: (t[0] + t[1], t[0]))
+        b["first"] = min(tiles, key=lambda t: (t[0] + t[1], t[0]))
+        mx = sum(xs) / len(xs)
+        my = sum(ys) / len(ys)
+        b["center"] = min(tiles, key=lambda t: (t[0] - mx) ** 2 + (t[1] - my) ** 2)
+        kind = rec.get("kind") if rec else None
+        lv = (rec or {}).get("lv") or h
+        guessed = not lv
+        if guessed:
+            if kind in ("church", "mosque", "temple"):
+                lv = 4
+            elif kind == "stadium":
+                lv = 5
+            elif zone == RES:
+                lv = rng.choice((2, 2, 3, 3, 4, 5)) if len(tiles) > 3 else rng.choice((1.6, 2, 2))
+            elif zone == COM:
+                lv = rng.choice((3, 4, 4, 5, 5, 6, 7))
+            elif zone == IND:
+                lv = rng.choice((1, 2, 2, 3))
+            else:
+                lv = rng.choice((2, 3, 4))
+        b["levels"] = lv
+        b["px"] = level_px(lv)
+        wall = tuple(rec["wall"]) if rec and rec.get("wall") else None
+        roof = tuple(rec["roof"]) if rec and rec.get("roof") else None
+        shape = (rec or {}).get("shape")
+
+        if kind in ("church", "mosque", "temple"):
+            b["kind"] = kind
+            b["walls"] = wall or rng.choice(STONE)
+            b["roof"] = roof or ((96, 160, 140) if kind == "mosque" else rng.choice(((90, 90, 100), (96, 150, 130),
+                                                                                   (150, 70, 50))))
+        elif kind == "stadium":
+            b["kind"] = "stadium"
+            b["walls"] = wall or (200, 200, 196)
+            b["roof"] = roof or (180, 180, 176)
+        elif kind in ("hospital", "station", "greenhouse", "garage"):
+            b["kind"] = kind
+            b["walls"] = wall or {"hospital": (236, 236, 232), "station": rng.choice(STONE),
+                                  "greenhouse": (170, 210, 190), "garage": (160, 160, 156)}[kind]
+            b["roof"] = roof or {"hospital": (200, 200, 196), "station": (150, 170, 180),
+                                 "greenhouse": (190, 226, 210), "garage": (130, 130, 128)}[kind]
+        elif zone == RES and lv <= 2.6:
+            b["kind"] = "house"
+            b["walls"] = wall or rng.choice(RES_WALLS)
+            b["roof"] = roof or rng.choice(RES_ROOFS)
+        elif zone == RES:
+            b["kind"] = "apt"
+            b["walls"] = wall or rng.choice(BRICK + STONE[:2])
+            b["roof"] = roof or shade(b["walls"], 0.75)
+        elif zone == COM and (guessed or (lv < 8 and rng.random() < 0.75)):
+            b["kind"] = "apt"
+            b["walls"] = wall or rng.choice(BRICK + STONE)
+            b["roof"] = roof or rng.choice([shade(b["walls"], 0.75), (150, 70, 50), (120, 110, 100)])
+            b["shops"] = True
+        elif zone == COM:
+            b["kind"] = "tower"
+            b["walls"] = wall or rng.choice(COM_WALLS)
+            b["roof"] = roof or mix(b["walls"], (120, 120, 120), 0.5)
+        elif zone == IND:
+            b["kind"] = "ind"
+            b["walls"] = wall or rng.choice(IND_WALLS)
+            b["roof"] = roof or shade(b["walls"], 0.82)
+        else:
+            b["kind"] = "civic"
+            b["walls"] = wall or rng.choice(STONE)
+            b["roof"] = roof or rng.choice(CIVIC_ROOFS)
+        # soften OSM colours a touch so they sit in the palette
+        if wall:
+            b["walls"] = mix(b["walls"], (170, 168, 160), 0.15)
+
+        pitched = shape in ("gabled", "hipped", "pyramidal", "gambrel", "saltbox", "half-hipped",
+                            "side_hipped", "mansard", "round") or \
+            (shape is None and b["kind"] in ("house", "church"))
+        if b["kind"] == "house" and not b["rect"]:
+            b["roofmode"] = "tilehip"
+        elif pitched and b["rect"] and b["size"] <= 40:
+            b["roofmode"] = "hip" if shape in ("hipped", "pyramidal", "half-hipped", "side_hipped") \
+                or (shape is None and b["kind"] == "house" and rng.random() < 0.5) else "gable"
+        elif shape in ("dome", "onion") or b["kind"] == "mosque":
+            b["roofmode"] = "dome"
+        elif shape == "mansard":
+            b["roofmode"] = "mansard"
+        else:
+            b["roofmode"] = "flat"
+        b["lit"] = rng.uniform(0.05, 0.35)
+        b["rng"] = rng
+        return b
+
+    def windows(self, s, a, b, h, wall, lit_p, rng, step_y=3, kind="tower", start=4):
+        dx = b[0] - a[0]
+        dy = b[1] - a[1]
+        n = int(abs(dx))
+        if n < 4 or h < 6:
+            return
+        sgn = 1 if dx > 0 else -1
+        dark = shade(wall, 0.55) if kind != "tower" else mix(shade(wall, 0.6), (40, 60, 90), 0.4)
+        lit = (250, 230, 150)
+        for i in range(2, n - 1, 3):
+            fx = a[0] + sgn * i
+            fy = a[1] + dy * i / abs(dx)
+            yy = start
+            while yy < h - 2:
+                s.fill(lit if rng.random() < lit_p else dark, (int(fx), int(fy - yy - 2), 1, 2))
+                yy += step_y
+
+    def building(self, s, x, y, comp, info):
+        cid = comp[y][x]
+        b = info[cid]
+        p = self.p
+        rng = b["rng"]
+        h = b["px"]
+        kind = b["kind"]
+
+        def same(nx, ny):
+            return 0 <= nx < self.n and 0 <= ny < self.n and comp[ny][nx] == cid
+
+        ins = 0.14 if kind != "house" else 0.2
+        x0 = 0.0 if same(x - 1, y) else ins
+        x1 = 1.0 if same(x + 1, y) else 1 - ins
+        y0 = 0.0 if same(x, y - 1) else ins
+        y1 = 1.0 if same(x, y + 1) else 1 - ins
+        wall = b["walls"]
+        left_c = wall
+        right_c = shade(wall, 0.72)
+        top_c = b["roof"] if kind != "tower" else shade(wall, 1.12)
+
+        lf = [p(x + x0, y + y1), p(x + x1, y + y1), p(x + x1, y + y1, h), p(x + x0, y + y1, h)]
+        rf = [p(x + x1, y + y0), p(x + x1, y + y1), p(x + x1, y + y1, h), p(x + x1, y + y0, h)]
+        self.quad(s, lf, left_c)
+        self.quad(s, rf, right_c)
+        wr = random.Random(hash((self.name, x, y)))
+        win_kind = {"tower": "tower", "apt": "apt", "civic": "apt", "hospital": "apt",
+                    "church": None, "mosque": None, "temple": None, "stadium": None,
+                    "station": "apt", "greenhouse": None, "garage": None, "ind": None,
+                    "house": None}[kind]
+        for face, visible, col, litf in ((lf, not same(x, y + 1), left_c, 1.0),
+                                         (rf, not same(x + 1, y), right_c, 0.7)):
+            if not visible:
+                continue
+            if win_kind:
+                start = 4
+                if b.get("shops") and self.near_road(x, y):
+                    # shopfront band with a coloured awning
+                    aw = b["rng"].choice(AWNINGS) if "aw" not in b else b["aw"]
+                    b["aw"] = aw
+                    pygame.draw.line(s, aw, (face[0][0], face[0][1] - 4), (face[1][0], face[1][1] - 4), 2)
+                    pygame.draw.line(s, (240, 220, 160), (face[0][0], face[0][1] - 1),
+                                     (face[1][0], face[1][1] - 1))
+                    start = 8
+                self.windows(s, face[0], face[1], h, col, b["lit"] * litf, wr,
+                             3 if win_kind == "tower" else 4, win_kind, start)
+            elif kind == "garage":
+                for k in range(4, int(h) - 1, 5):
+                    pygame.draw.line(s, (60, 60, 64), (face[0][0], face[0][1] - k), (face[1][0], face[1][1] - k), 2)
+            elif kind in ("church", "mosque", "temple", "civic"):
+                # tall arched windows
+                dx = face[1][0] - face[0][0]
+                for i in range(3, int(abs(dx)) - 2, 5):
+                    fx = face[0][0] + (i if dx > 0 else -i)
+                    fy = face[0][1] + (face[1][1] - face[0][1]) * i / abs(dx)
+                    s.fill(shade(col, 0.5), (int(fx), int(fy - h * 0.75), 1, int(h * 0.5)))
+            elif kind == "house":
+                mx, my = ((face[0][0] + face[1][0]) / 2, (face[0][1] + face[1][1]) / 2)
+                s.fill((70, 60, 50) if face is lf else shade(right_c, 0.6), (int(mx) - 1, int(my) - 5, 2, 4))
+            elif kind == "stadium":
+                for k in range(3, int(h) - 1, 3):
+                    pygame.draw.line(s, shade(col, 0.82), (face[0][0], face[0][1] - k), (face[1][0], face[1][1] - k))
+
+        mode = b["roofmode"]
+        if mode == "tilehip":
+            self.tile_hip(s, x, y, x0, y0, x1, y1, h, b["roof"])
+        elif mode in ("gable", "hip"):
+            pass   # whole-building roof drawn after the last tile
+        else:
+            top = [p(x + x0, y + y0, h), p(x + x1, y + y0, h), p(x + x1, y + y1, h), p(x + x0, y + y1, h)]
+            self.quad(s, top, top_c)
+            if not same(x, y + 1):
+                pygame.draw.line(s, shade(top_c, 1.2), top[3], top[2])
+            if not same(x + 1, y):
+                pygame.draw.line(s, shade(top_c, 0.85), top[1], top[2])
+            if not same(x, y - 1):
+                pygame.draw.line(s, shade(top_c, 0.8), top[0], top[1])
+            if not same(x - 1, y):
+                pygame.draw.line(s, shade(top_c, 0.8), top[0], top[3])
+            if mode == "mansard":
+                inner = [p(x + x0 + (0.12 if x0 else 0), y + y0 + (0.12 if y0 else 0), h + 3),
+                         p(x + x1 - (0.12 if x1 < 1 else 0), y + y0 + (0.12 if y0 else 0), h + 3),
+                         p(x + x1 - (0.12 if x1 < 1 else 0), y + y1 - (0.12 if y1 < 1 else 0), h + 3),
+                         p(x + x0 + (0.12 if x0 else 0), y + y1 - (0.12 if y1 < 1 else 0), h + 3)]
+                self.quad(s, inner, shade(top_c, 1.15))
+            self.roof_details(s, x, y, b, h, top_c, wall)
+
+        if kind == "church" and (x, y) == b["first"]:
+            self.spire(s, x + 0.5, y + 0.5, h, b)
+        if kind == "mosque" and (x, y) == b["first"] and b["size"] > 1:
+            self.minaret(s, x + 0.3, y + 0.3, h, b)
+        if (x, y) == b["last"]:
+            if mode in ("gable", "hip"):
+                self.big_roof(s, b, mode)
+            if mode == "dome" or (kind == "church" and b["size"] >= 12 and mode == "flat"):
+                cx, cy = b["center"]
+                self.dome(s, cx + 0.5, cy + 0.5, h, min(12, 4 + 1.6 * math.sqrt(b["size"])), b["roof"])
+            if kind == "hospital":
+                cx, cy = b["center"]
+                sx, sy = p(cx + 0.5, cy + 0.5, h)
+                s.fill((210, 40, 40), (int(sx) - 3, int(sy) - 1, 7, 2))
+                s.fill((210, 40, 40), (int(sx) - 1, int(sy) - 3, 2, 6))
+
+    def near_road(self, x, y):
+        return any(self.tile(x + dx, y + dy) == ROAD for dx, dy in ((1, 0), (0, 1)))
+
+    def roof_details(self, s, x, y, b, h, top_c, wall):
+        rng = b["rng"]
+        p = self.p
+        kind = b["kind"]
+        if kind == "tower":
+            if rng.random() < 0.07:
+                self.box(s, x + 0.35, y + 0.35, x + 0.6, y + 0.6, h, 4, (170, 170, 170))
+            if b["levels"] >= 40 and (x, y) == b["center"]:
+                if b["size"] >= 6 and rng.random() < 0.5:
+                    cx, cy = p(x + 0.5, y + 0.5, h)
+                    pygame.draw.ellipse(s, (230, 230, 220), (int(cx) - 6, int(cy) - 3, 12, 6), 1)
+                    s.fill((230, 230, 220), (int(cx) - 1, int(cy) - 1, 3, 2))
+                elif rng.random() < 0.6:
+                    ax, ay = p(x + 0.5, y + 0.5, h)
+                    ln = rng.randint(12, 30)
+                    pygame.draw.line(s, (70, 70, 70), (ax, ay), (ax, ay - ln))
+                    s.set_at((int(ax), int(ay - ln)), (255, 60, 60))
+        elif kind == "apt":
+            r = rng.random()
+            if r < 0.05:
+                self.box(s, x + 0.4, y + 0.4, x + 0.62, y + 0.62, h, 3, shade(wall, 0.8))
+            elif r < 0.09 and b["levels"] >= 5:
+                self.water_tank(s, x + 0.55, y + 0.5, h)
+            elif r < 0.12:
+                self.sub(s, x, y, h, (80, 140, 70), 0.25, 0.25, 0.7, 0.7)   # roof garden
+        elif kind == "ind":
+            for i in range(3):
+                u = 0.2 + i * 0.25
+                self.line(s, shade(top_c, 0.7), (x + u, y + 0.1), (x + u, y + 0.9), h)
+            if rng.random() < 0.04:
+                self.chimney(s, x + 0.65, y + 0.35, h, 24)
+        elif kind == "stadium":
+            self.sub(s, x, y, h, (110, 110, 120), 0.1, 0.1, 0.9, 0.9)
+            for k in range(3):
+                self.line(s, rng.choice(((180, 40, 40), (40, 70, 160), (200, 200, 200))),
+                          (x + 0.1, y + 0.25 + k * 0.25), (x + 0.9, y + 0.25 + k * 0.25), h)
+        elif kind == "station":
+            for k in range(4):
+                self.line(s, shade(top_c, 0.8), (x + 0.12 + k * 0.25, y), (x + 0.12 + k * 0.25, y + 1), h)
+        elif kind == "greenhouse":
+            for k in range(3):
+                self.line(s, (240, 250, 245), (x + 0.25 + k * 0.25, y), (x + 0.25 + k * 0.25, y + 1), h)
+        elif kind == "garage":
+            for _ in range(2):
+                if rng.random() < 0.6:
+                    sx, sy = p(x + rng.uniform(.2, .8), y + rng.uniform(.2, .8), h)
+                    s.fill(rng.choice(CAR_COLORS), (int(sx) - 1, int(sy) - 1, 3, 2))
+
+    def tile_hip(self, s, x, y, x0, y0, x1, y1, h, r):
+        p = self.p
+        rh = 5
+        cx, cy = p(x + (x0 + x1) / 2, y + (y0 + y1) / 2, h + rh)
+        ov = 0.04
+        c00 = p(x + x0 - ov, y + y0 - ov, h)
+        c10 = p(x + x1 + ov, y + y0 - ov, h)
+        c11 = p(x + x1 + ov, y + y1 + ov, h)
+        c01 = p(x + x0 - ov, y + y1 + ov, h)
+        self.quad(s, [c00, c10, (cx, cy)], shade(r, 1.15))
+        self.quad(s, [c00, c01, (cx, cy)], shade(r, 1.25))
+        self.quad(s, [c01, c11, (cx, cy)], shade(r, 1.0))
+        self.quad(s, [c10, c11, (cx, cy)], shade(r, 0.72))
+        pygame.draw.line(s, shade(r, 0.55), c01, c11)
+        pygame.draw.line(s, shade(r, 0.5), c10, c11)
+
+    def big_roof(self, s, b, mode):
+        """Gable or hip roof spanning a rectangular building."""
+        p = self.p
+        bx0, by0, bx1, by1 = b["bbox"]
+        ins = 0.14 if b["kind"] != "house" else 0.2
+        ov = 0.05
+        X0, Y0 = bx0 + ins - ov, by0 + ins - ov
+        X1, Y1 = bx1 + 1 - ins + ov, by1 + 1 - ins + ov
+        h = b["px"]
+        w_x, w_y = X1 - X0, Y1 - Y0
+        along_x = w_x >= w_y
+        short = min(w_x, w_y)
+        rh = min(22, 3 + 7 * short)
+        r = b["roof"]
+        if along_x:
+            cy = (Y0 + Y1) / 2
+            ra = (X0 + (short / 2 if mode == "hip" else 0), cy)
+            rb = (X1 - (short / 2 if mode == "hip" else 0), cy)
+            back = [p(X0, Y0, h), p(X1, Y0, h), p(*rb, h + rh), p(*ra, h + rh)]
+            front = [p(X0, Y1, h), p(X1, Y1, h), p(*rb, h + rh), p(*ra, h + rh)]
+            end_l = [p(X0, Y0, h), p(X0, Y1, h), p(*ra, h + rh)]
+            end_r = [p(X1, Y0, h), p(X1, Y1, h), p(*rb, h + rh)]
+            self.quad(s, back, shade(r, 1.2))
+            self.quad(s, end_l, shade(r, 1.1) if mode == "hip" else shade(b["walls"], 1.0))
+            self.quad(s, front, shade(r, 0.95))
+            self.quad(s, end_r, shade(r, 0.72) if mode == "hip" else shade(b["walls"], 0.72))
+            pygame.draw.line(s, shade(r, 1.35), p(*ra, h + rh), p(*rb, h + rh))
+            pygame.draw.line(s, shade(r, 0.55), p(X0, Y1, h), p(X1, Y1, h))
+            # roof tile rows
+            for k in (0.33, 0.66):
+                yy = cy + (Y1 - cy) * k
+                zz = h + rh * (1 - k)
+                pygame.draw.line(s, shade(r, 0.85), p(X0 + (ra[0] - X0) * (1 - k), yy, zz),
+                                 p(X1 - (X1 - rb[0]) * (1 - k), yy, zz))
+        else:
+            cx = (X0 + X1) / 2
+            ra = (cx, Y0 + (short / 2 if mode == "hip" else 0))
+            rb = (cx, Y1 - (short / 2 if mode == "hip" else 0))
+            back = [p(X0, Y0, h), p(X0, Y1, h), p(*rb, h + rh), p(*ra, h + rh)]
+            front = [p(X1, Y0, h), p(X1, Y1, h), p(*rb, h + rh), p(*ra, h + rh)]
+            end_b = [p(X0, Y0, h), p(X1, Y0, h), p(*ra, h + rh)]
+            end_f = [p(X0, Y1, h), p(X1, Y1, h), p(*rb, h + rh)]
+            self.quad(s, back, shade(r, 1.25))
+            self.quad(s, end_b, shade(r, 1.1) if mode == "hip" else shade(b["walls"], 0.9))
+            self.quad(s, front, shade(r, 0.75))
+            self.quad(s, end_f, shade(r, 1.0) if mode == "hip" else shade(b["walls"], 1.0))
+            pygame.draw.line(s, shade(r, 1.35), p(*ra, h + rh), p(*rb, h + rh))
+            pygame.draw.line(s, shade(r, 0.5), p(X1, Y0, h), p(X1, Y1, h))
+            for k in (0.33, 0.66):
+                xx = cx + (X1 - cx) * k
+                zz = h + rh * (1 - k)
+                pygame.draw.line(s, shade(r, 0.62), p(xx, Y0 + (ra[1] - Y0) * (1 - k), zz),
+                                 p(xx, Y1 - (Y1 - rb[1]) * (1 - k), zz))
+
+    def dome(self, s, gx, gy, z, r, col):
+        sx, sy = self.p(gx, gy, z)
+        sx, sy = int(sx), int(sy)
+        r = int(r)
+        # drum
+        s.fill(shade(col, 0.7), (sx - r, sy - 3, 2 * r, 3))
+        rect = pygame.Rect(sx - r, sy - 3 - r, 2 * r, 2 * r)
+        pygame.draw.ellipse(s, shade(col, 0.75), rect.move(0, 1))
+        pygame.draw.ellipse(s, col, rect)
+        pygame.draw.ellipse(s, shade(col, 1.3), (sx - r // 2 - 1, sy - 3 - r + 1, r, r))
+        s.fill(shade(col, 1.0), (sx - r, sy - 3, 2 * r, 2))  # cut the dome's lower half flat
+        pygame.draw.line(s, (220, 190, 90), (sx, sy - 3 - r), (sx, sy - 7 - r))
+
+    def spire(self, s, gx, gy, z, b):
+        p = self.p
+        w = 0.22
+        tower_h = 10 + min(14, b["size"])
+        c = b["walls"]
+        self.box(s, gx - w, gy - w, gx + w, gy + w, z, tower_h, c)
+        # louvred belfry openings
+        sx, sy = p(gx, gy + w, z + tower_h - 4)
+        s.fill(shade(c, 0.4), (int(sx) - 4, int(sy) - 1, 2, 3))
+        sx, sy = p(gx + w, gy, z + tower_h - 4)
+        s.fill(shade(c, 0.3), (int(sx) + 2, int(sy) - 1, 2, 3))
+        apex = p(gx, gy, z + tower_h + 20 + min(10, b["size"]))
+        base = z + tower_h
+        r = b["roof"]
+        self.quad(s, [p(gx - w, gy + w, base), p(gx + w, gy + w, base), apex], shade(r, 1.1))
+        self.quad(s, [p(gx + w, gy - w, base), p(gx + w, gy + w, base), apex], shade(r, 0.7))
+        pygame.draw.line(s, (230, 200, 100), apex, (apex[0], apex[1] - 4))
+        pygame.draw.line(s, (230, 200, 100), (apex[0] - 1, apex[1] - 3), (apex[0] + 1, apex[1] - 3))
+
+    def minaret(self, s, gx, gy, z, b):
+        p = self.p
+        c = b["walls"]
+        bx, by = p(gx, gy, 0)
+        top = z + 26
+        tx, ty = p(gx, gy, top)
+        s.fill(c, (int(bx) - 1, int(ty), 3, int(by - ty)))
+        s.fill(shade(c, 0.7), (int(bx) + 1, int(ty), 1, int(by - ty)))
+        s.fill(shade(c, 0.85), (int(bx) - 2, int(ty) + 8, 5, 2))
+        pygame.draw.polygon(s, b["roof"], [(tx - 2, ty), (tx + 2, ty), (tx, ty - 6)])
+
+    def box(self, s, x0, y0, x1, y1, z, h, c):
+        p = self.p
+        self.quad(s, [p(x0, y1, z), p(x1, y1, z), p(x1, y1, z + h), p(x0, y1, z + h)], c)
+        self.quad(s, [p(x1, y0, z), p(x1, y1, z), p(x1, y1, z + h), p(x1, y0, z + h)], shade(c, 0.75))
+        self.quad(s, [p(x0, y0, z + h), p(x1, y0, z + h), p(x1, y1, z + h), p(x0, y1, z + h)],
+                  shade(c, 1.15))
+
+    def water_tank(self, s, gx, gy, z):
+        sx, sy = self.p(gx, gy, z)
+        sx, sy = int(sx), int(sy)
+        wood = (120, 84, 56)
+        for dx in (-2, 2):
+            pygame.draw.line(s, (60, 50, 44), (sx + dx, sy), (sx + dx, sy - 3))
+        s.fill(wood, (sx - 3, sy - 9, 6, 6))
+        s.fill(shade(wood, 0.7), (sx + 1, sy - 9, 2, 6))
+        pygame.draw.polygon(s, (70, 60, 52), [(sx - 4, sy - 9), (sx + 3, sy - 9), (sx, sy - 12)])
+
+    def chimney(self, s, gx, gy, z, height):
+        sx, sy = self.p(gx, gy, z)
+        sx, sy = int(sx), int(sy)
+        hh = int(height)
+        s.fill((150, 80, 60), (sx - 2, sy - hh, 4, hh))
+        s.fill((110, 60, 46), (sx + 1, sy - hh, 1, hh))
+        for k in range(6, hh - 2, 10):
+            s.fill((200, 200, 200), (sx - 2, sy - hh + k, 4, 2))
+        s.fill((50, 50, 50), (sx - 2, sy - hh - 1, 4, 2))
+
+    # ============================================================== objects
+    def draw_object(self, s, depth, o, ox, oy):
+        kind, gx, gy, hm = o
+        p = self.p
+        rng = self.rng
+        if kind == "tree":
+            sx, sy = p(gx, gy)
+            self.tree(s, sx, sy, 0.85)
+            return
+        if kind == "fountain":
+            sx, sy = p(gx, gy)
+            sx, sy = int(sx), int(sy)
+            pygame.draw.ellipse(s, (180, 180, 176), (sx - 5, sy - 3, 10, 6))
+            pygame.draw.ellipse(s, (90, 180, 220), (sx - 4, sy - 2, 8, 4))
+            for k in range(4):
+                s.set_at((sx + rng.randint(-1, 1), sy - 3 - k), (220, 240, 255))
+            return
+        hpx = level_px(hm / 3.2)
+        pad = 70 if kind == "crane" else 10
+
+        def draw(tmp):
+            sx, sy = p(gx, gy)
+            sx, sy = int(sx), int(sy)
+            hh = int(hpx)
+            if kind == "mast":
+                pygame.draw.line(tmp, (150, 150, 156), (sx - 2, sy), (sx, sy - hh))
+                pygame.draw.line(tmp, (110, 110, 116), (sx + 2, sy), (sx, sy - hh))
+                for k in range(4, hh, 6):
+                    w = max(0, int(2 * (1 - k / hh)))
+                    pygame.draw.line(tmp, (130, 130, 136), (sx - w, sy - k), (sx + w, sy - k))
+                tmp.set_at((sx, sy - hh - 1), (255, 60, 60))
+            elif kind == "lighthouse":
+                for k in range(hh):
+                    w = 3 if k < hh * 0.6 else 2
+                    col = (236, 236, 230) if (k // 5) % 2 == 0 else (200, 50, 46)
+                    tmp.fill(col, (sx - w, sy - k, 2 * w, 1))
+                tmp.fill((40, 40, 44), (sx - 3, sy - hh - 4, 6, 4))
+                tmp.fill((255, 230, 120), (sx - 2, sy - hh - 3, 4, 2))
+                pygame.draw.polygon(tmp, (200, 50, 46), [(sx - 3, sy - hh - 4), (sx + 3, sy - hh - 4),
+                                                         (sx, sy - hh - 7)])
+            elif kind == "chimney":
+                self.chimney(tmp, gx, gy, 0, hh)
+            elif kind == "water_tower":
+                for dx in (-4, -1, 2, 4):
+                    pygame.draw.line(tmp, (90, 90, 96), (sx + dx, sy), (sx + dx // 2, sy - hh + 8))
+                pygame.draw.ellipse(tmp, (150, 160, 170), (sx - 6, sy - hh - 4, 12, 12))
+                pygame.draw.ellipse(tmp, (190, 200, 206), (sx - 5, sy - hh - 3, 6, 6))
+            elif kind == "crane":
+                yellow = (230, 180, 40)
+                tmp.fill((120, 120, 120), (sx - 3, sy - 2, 6, 3))
+                tmp.fill(yellow, (sx - 1, sy - hh, 3, hh))
+                for k in range(3, hh, 4):
+                    tmp.set_at((sx, sy - k), (150, 110, 20))
+                d = 1 if (int(gx * 7 + gy * 3) % 2) else -1
+                jib = 52
+                pygame.draw.line(tmp, yellow, (sx, sy - hh), (sx + d * jib, sy - hh + d * 0 + 6), 2)
+                pygame.draw.line(tmp, yellow, (sx, sy - hh), (sx - d * 16, sy - hh - 3), 2)
+                tmp.fill((90, 90, 96), (sx - d * 16 - 2, sy - hh - 3, 4, 4))
+                pygame.draw.line(tmp, yellow, (sx, sy - hh - 8), (sx, sy - hh))
+                pygame.draw.line(tmp, (60, 60, 60), (sx, sy - hh - 8), (sx + d * jib, sy - hh + 6))
+                hx = sx + d * int(jib * 0.6)
+                pygame.draw.line(tmp, (50, 50, 50), (hx, sy - hh + 4), (hx, sy - hh + 24))
+                tmp.fill((200, 60, 40), (hx - 1, sy - hh + 24, 3, 3))
+
+        left = int(p(gx, gy)[0]) - TW // 2 - pad
+        top = int(p(gx, gy)[1] - hpx) - 30
+        self.stamp(s, depth, left, top, TW + 2 * pad, int(hpx) + 50, int(gx) + int(gy) + 1, draw)
+
+    def snap_tree(self, gx, gy):
+        x, y = int(gx), int(gy)
+        t = self.tile(x, y)
+        if t is None or t in BUILDING or t in (WATER, POOL, PIER, PITCH, PARKING):
+            return None
+        if t == RAIL and not self.road_lines:
+            return None
+        if self.road_lines:
+            if self.is_bridge(x, y):
+                return None
+            for a, b, w, _rc in self.seg_index.get((x, y), ()):
+                dx, dy = b[0] - a[0], b[1] - a[1]
+                L2 = dx * dx + dy * dy or 1e-9
+                t = max(0.0, min(1.0, ((gx - a[0]) * dx + (gy - a[1]) * dy) / L2))
+                cx, cy = a[0] + dx * t, a[1] + dy * t
+                dd = math.hypot(gx - cx, gy - cy)
+                need = w + 0.1
+                if dd < need:
+                    if dd < 1e-6:
+                        return None
+                    gx, gy = cx + (gx - cx) / dd * need, cy + (gy - cy) / dd * need
+            if self.tile(int(gx), int(gy)) in BUILDING or self.tile(int(gx), int(gy)) in (WATER, None):
+                return None
+            return (gx, gy)
+        if t == ROAD:
+            if self.is_bridge(x, y):
+                return None
+            rc = self.auxv(x, y) & 3 or 1
+            margin = (0.5 - {1: 0.30, 2: 0.36, 3: 0.43}[rc]) / 2
+            u, v = gx - x, gy - y
+            u = margin if u < 0.5 else 1 - margin
+            v = margin if v < 0.5 else 1 - margin
+            return (x + u, y + v)
+        return (gx, gy)
+
+    # ============================================================ whole map
+    def render(self):
+        """Returns (image, depth). depth holds x+y+1 of whatever tall thing covers
+        each pixel (0 = nothing), so sprites drawn later (cars, boats) can be
+        hidden behind buildings that stand in front of them."""
+        size = self.p.size()
+        s = pygame.Surface(size)
+        s.fill((0, 0, 0))
+        depth = pygame.Surface(size)
+        depth.fill((0, 0, 0))
+        n = self.n
+
+        # pass 1: flat ground
+        for d in range(2 * n - 1):
+            for x in range(max(0, d - n + 1), min(n, d + 1)):
+                self.ground(s, x, d - x)
+        self.pitch_overlays(s)
+        if self.road_lines or self.rail_lines:
+            self.draw_network(s)
+            self.restore_bridges(s)
+
+        # objects per tile
+        per_tile = {}
+        tree_count = {}
+        for o in self.objects:
+            kind, gx, gy = o[0], o[1], o[2]
+            if kind == "tree":
+                pos = self.snap_tree(gx, gy)
+                if not pos:
+                    continue
+                key = (int(pos[0]), int(pos[1]))
+                if tree_count.get(key, 0) >= 3:
+                    continue
+                tree_count[key] = tree_count.get(key, 0) + 1
+                o = ["tree", pos[0], pos[1], 0]
+            per_tile.setdefault((int(o[1]), int(o[2])), []).append(o)
+        for v in per_tile.values():
+            v.sort(key=lambda o: o[1] + o[2])
+
+        # pass 2: everything that sticks up, back to front
+        comp, info = self.components()
+        rng = self.rng
+        for d in range(2 * n - 1):
+            for x in range(max(0, d - n + 1), min(n, d + 1)):
+                y = d - x
+                t = self.t[y][x]
+                if self.is_bridge(x, y):
+                    self.stamp_tile(s, depth, x, y, BRIDGE_Z + 4, lambda tmp: self.bridge(tmp, x, y))
+                elif t in BUILDING:
+                    b = info[comp[y][x]]
+                    extra = 50 if b["kind"] in ("church", "mosque") else 26
+                    if b["roofmode"] in ("gable", "hip", "dome") and (x, y) == b["last"]:
+                        # the roof spans the whole building: stamp its bounding box
+                        bx0, by0, bx1, by1 = b["bbox"]
+                        left = int(self.p(bx0, by1 + 1)[0]) - 8
+                        right = int(self.p(bx1 + 1, by0)[0]) + 8
+                        top = int(self.p(bx0, by0)[1] - b["px"]) - 70
+                        bottom = int(self.p(bx1 + 1, by1 + 1)[1]) + 4
+                        self.stamp(s, depth, left, top, right - left, bottom - top, x + y + 1,
+                                   lambda tmp: self.building(tmp, x, y, comp, info))
+                    else:
+                        self.stamp_tile(s, depth, x, y, b["px"] + extra,
+                                        lambda tmp: self.building(tmp, x, y, comp, info))
+                elif t == PARK:
+                    for _ in range(rng.choice((0, 1, 1, 2))):
+                        sx, sy = self.p(x + rng.uniform(0.2, 0.8), y + rng.uniform(0.2, 0.8))
+                        self.tree(s, sx, sy)
+                elif t == FOREST:
+                    for u, v in ((0.25, 0.3), (0.7, 0.3), (0.3, 0.75), (0.75, 0.72), (0.5, 0.5)):
+                        if rng.random() < 0.8:
+                            sx, sy = self.p(x + u + rng.uniform(-.08, .08), y + v + rng.uniform(-.08, .08))
+                            self.tree(s, sx, sy, 1.1, dark=True)
+                elif t in (LU_RES, CEMETERY) and rng.random() < 0.25:
+                    sx, sy = self.p(x + rng.uniform(0.3, 0.7), y + rng.uniform(0.3, 0.7))
+                    self.tree(s, sx, sy, 0.8)
+                for o in per_tile.get((x, y), ()):
+                    self.draw_object(s, depth, o, x, y)
+        return s, depth
+
+
+# ------------------------------------------------------------- city model ---
+class City:
+    def __init__(self, path):
+        with open(path) as f:
+            self.data = json.load(f)
+        self.name = self.data["name"]
+        self.n = self.data["grid"]
+        self.tiles = self.data["tiles"]
+        self.aux = self.data.get("aux") or [[0] * self.n for _ in range(self.n)]
+        self.proj = Proj(self.n)
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        base = os.path.splitext(os.path.basename(path))[0]
+        cache = os.path.join(CACHE_DIR, f"{base}-v{RENDER_VERSION}.png")
+        dcache = cache.replace(".png", "-depth.png")
+        if os.path.exists(cache) and os.path.exists(dcache) and \
+                os.path.getmtime(cache) >= os.path.getmtime(path):
+            self.surface = pygame.image.load(cache)
+            depth = pygame.image.load(dcache)
+        else:
+            for old in glob.glob(os.path.join(CACHE_DIR, f"{glob.escape(base)}-v*.png")):
+                os.remove(old)
+            self.surface, depth = CityRenderer(self.data).render()
+            pygame.image.save(self.surface, cache)
+            pygame.image.save(depth, dcache)
+        self.depth = pygame.surfarray.array_red(depth)   # indexed [x, y]
+        if pygame.display.get_surface() is not None:
+            self.surface = self.surface.convert()
+        n = self.n
+        self.water = [(x, y) for y in range(n) for x in range(n) if self.tiles[y][x] == WATER]
+        self.roads = {(x, y) for y in range(n) for x in range(n) if self.tiles[y][x] in ROADLIKE}
+        self.rails = {(x, y) for y in range(n) for x in range(n) if self.tiles[y][x] == RAIL}
+        self.open_water = [(x, y) for (x, y) in self.water
+                           if all(self.is_water(x + dx, y + dy) for dx in (-2, 0, 2) for dy in (-2, 0, 2))]
+        self.ferries = self.data.get("ferries", [])
+        self.water_set = set(self.water)
+        open_set = set(self.open_water)
+        self.canal_water = [t for t in self.water
+                            if t not in open_set and sum((t[0] + dx, t[1] + dy) in self.water_set
+                                                         for dx, dy in DIRS) >= 2]
+        self.road_graph = build_graph([pc for rc, pts in self.data.get("roads") or []
+                                       for pc in clip_polyline(pts, n)])
+        self.rail_graph = build_graph([pc for pts in self.data.get("rails") or []
+                                       for pc in clip_polyline(pts, n)])
+        self.left_hand = left_hand_traffic(self.data["lat"], self.data["lon"])
+
+    def is_water(self, x, y):
+        return 0 <= x < self.n and 0 <= y < self.n and self.tiles[y][x] == WATER
+
+    def bridge(self, x, y):
+        return (x, y) in self.roads and self.aux[y][x] & BRIDGE_FLAG or \
+            (x, y) in self.rails and self.aux[y][x] & BRIDGE_FLAG
+
+
+def build_graph(lines):
+    nodes, index, adj = [], {}, []
+    for pts in lines:
+        prev = None
+        for q in pts:
+            k = (round(q[0], 2), round(q[1], 2))
+            i = index.get(k)
+            if i is None:
+                i = index[k] = len(nodes)
+                nodes.append(k)
+                adj.append([])
+            if prev is not None and prev != i and i not in adj[prev]:
+                adj[prev].append(i)
+                adj[i].append(prev)
+            prev = i
+    return nodes, adj
+
+
+def left_hand_traffic(lat, lon):
+    boxes = [(-8.7, 49.8, 1.8, 60.9),      # UK & Ireland
+             (128.0, 30.0, 146.0, 46.0),   # Japan
+             (113.8, 22.1, 114.5, 22.6),   # Hong Kong
+             (112.0, -44.0, 154.0, -10.0), # Australia
+             (166.0, -47.5, 179.0, -34.0), # New Zealand
+             (68.0, 6.0, 89.0, 35.0)]      # India
+    return any(a <= lon <= c and b <= lat <= d for a, b, c, d in boxes)
+
+
+class GraphMover:
+    """Follows the real street (or rail) network: node -> node along OSM lines."""
+
+    def __init__(self, city, graph, rng, speed, lane):
+        self.city = city
+        self.nodes, self.adj = graph
+        self.rng = rng
+        self.speed = speed
+        self.lane = lane * (-1 if city.left_hand else 1)
+        starts = [i for i, a in enumerate(self.adj) if a]
+        self.a = rng.choice(starts)
+        self.b = rng.choice(self.adj[self.a])
+        self.t = rng.random() * self.seg_len()
+        self.g = self.nodes[self.a]
+
+    def seg_len(self):
+        (ax, ay), (bx, by) = self.nodes[self.a], self.nodes[self.b]
+        return math.hypot(bx - ax, by - ay) or 1e-6
+
+    def choose(self, cur, prev):
+        opts = self.adj[cur]
+        fwd = [o for o in opts if o != prev] or opts
+        if len(fwd) > 1 and self.rng.random() < 0.7:
+            (px, py), (cx, cy) = self.nodes[prev], self.nodes[cur]
+            hx, hy = cx - px, cy - py
+
+            def turn(o):
+                ox, oy = self.nodes[o][0] - cx, self.nodes[o][1] - cy
+                return -(hx * ox + hy * oy) / ((math.hypot(hx, hy) * math.hypot(ox, oy)) or 1)
+            return min(fwd, key=turn)
+        return self.rng.choice(fwd)
+
+    def update(self, dt):
+        self.t += dt * self.speed
+        L = self.seg_len()
+        while self.t >= L:
+            self.t -= L
+            nxt = self.choose(self.b, self.a)
+            self.a, self.b = self.b, nxt
+            L = self.seg_len()
+
+    def pos(self, lane=None):
+        (ax, ay), (bx, by) = self.nodes[self.a], self.nodes[self.b]
+        L = self.seg_len()
+        f = min(1.0, self.t / L)
+        dx, dy = (bx - ax) / L, (by - ay) / L
+        lane = self.lane if lane is None else lane
+        gx = ax + (bx - ax) * f - dy * lane
+        gy = ay + (by - ay) * f + dx * lane
+        self.g = (gx, gy)
+        z = BRIDGE_Z if self.city.bridge(int(gx), int(gy)) else 0
+        return self.city.proj(gx, gy, z), (dx, dy)
+
+    def depth_limit(self):
+        return int(self.g[0]) + int(self.g[1]) + 1
+
+
+class GraphTrain(GraphMover):
+    def __init__(self, city, rng):
+        super().__init__(city, city.rail_graph, rng, 1.6, 0)
+        self.trail = []
+        self.cars = rng.randint(3, 6)
+        self.color = rng.choice(((200, 200, 205), (210, 60, 50), (60, 110, 180), (230, 190, 60)))
+
+    def update(self, dt):
+        super().update(dt)
+        (sx, sy), _ = self.pos(0)
+        if not self.trail or math.hypot(sx - self.trail[-1][0], sy - self.trail[-1][1]) >= 1:
+            self.trail.append((sx, sy))
+            self.trail = self.trail[-(self.cars * 8 + 2):]
+
+
+class Mover:
+    """Something that follows a 4-connected tile network (cars, trains)."""
+
+    def __init__(self, city, net, rng, speed):
+        self.city = city
+        self.net = net
+        self.rng = rng
+        self.cur = rng.choice(list(net))
+        self.prev = self.cur
+        self.nxt = self.pick()
+        self.t = rng.random()
+        self.speed = speed
+
+    def pick(self):
+        x, y = self.cur
+        opts = [(x + dx, y + dy) for dx, dy in DIRS if (x + dx, y + dy) in self.net]
+        fwd = [o for o in opts if o != self.prev]
+        if fwd:
+            dx, dy = self.cur[0] - self.prev[0], self.cur[1] - self.prev[1]
+            straight = (x + dx, y + dy)
+            if straight in fwd and self.rng.random() < 0.75:
+                return straight
+            return self.rng.choice(fwd)
+        return opts[0] if opts else self.cur
+
+    def update(self, dt):
+        self.t += dt * self.speed
+        while self.t >= 1:
+            self.t -= 1
+            self.prev, self.cur = self.cur, self.nxt
+            self.nxt = self.pick()
+
+    def pos(self, lane=0.18):
+        (ax, ay), (bx, by) = self.cur, self.nxt
+        gx = ax + (bx - ax) * self.t + 0.5
+        gy = ay + (by - ay) * self.t + 0.5
+        dx, dy = bx - ax, by - ay
+        gx += -dy * lane
+        gy += dx * lane
+        z = BRIDGE_Z if (self.city.bridge(*self.cur) and self.city.bridge(*self.nxt)) else 0
+        return self.city.proj(gx, gy, z), (dx, dy)
+
+    def depth_limit(self):
+        return max(self.cur[0] + self.cur[1], self.nxt[0] + self.nxt[1]) + 1
+
+
+class Train(Mover):
+    def __init__(self, city, rng):
+        super().__init__(city, city.rails, rng, 1.4)
+        self.trail = []
+        self.cars = rng.randint(3, 6)
+        self.color = rng.choice(((200, 200, 205), (210, 60, 50), (60, 110, 180), (230, 190, 60)))
+
+    def update(self, dt):
+        super().update(dt)
+        (sx, sy), _ = self.pos(0)
+        if not self.trail or math.hypot(sx - self.trail[-1][0], sy - self.trail[-1][1]) >= 1:
+            self.trail.append((sx, sy))
+            self.trail = self.trail[-(self.cars * 8 + 2):]
+
+
+# length, beam (tiles; 1 tile = 20 m), hull height px, hull colour, deck colour
+BOAT_SHAPE = {
+    "ferry": (2.2, 0.5, 4, (40, 70, 140), (226, 228, 230)),
+    "yacht": (1.1, 0.3, 3, (236, 236, 236), (190, 160, 120)),
+    "speed": (0.45, 0.16, 2, (236, 236, 236), (210, 60, 50)),
+    "tug": (0.8, 0.3, 3, (30, 30, 34), (190, 40, 36)),
+    "barge": (3.6, 0.6, 3, (60, 52, 50), (90, 80, 76)),
+    "sail": (0.55, 0.18, 2, (236, 236, 236), (180, 150, 110)),
+    "gondola": (0.55, 0.08, 1, (24, 24, 28), (60, 40, 40)),
+    "tour": (1.0, 0.2, 2, (40, 60, 90), (90, 100, 110)),
+}
+BOAT_SPEED = {"sail": 0.25, "speed": 0.9, "yacht": 0.4, "barge": 0.18, "tug": 0.35}
+
+
+class Boat:
+    def __init__(self, city, rng, route=None):
+        self.city = city
+        self.rng = rng
+        self.route = route
+        if route:
+            self.kind = "ferry"
+            self.i = 0
+            self.t = rng.random()
+            self.dirn = 1
+            self.speed = 0.6
+        else:
+            self.kind = rng.choices(list(BOAT_SPEED), weights=(35, 20, 15, 15, 15))[0]
+            x, y = rng.choice(city.open_water)
+            self.gx, self.gy = x + 0.5, y + 0.5
+            self.heading = rng.uniform(0, 2 * math.pi)
+            self.speed = BOAT_SPEED[self.kind] * rng.uniform(0.8, 1.2)
+
+    def update(self, dt):
+        if self.route:
+            r = self.route
+            while True:
+                a, b = r[self.i], r[self.i + 1]
+                L = math.hypot(b[0] - a[0], b[1] - a[1]) or 1e-6
+                self.t += dt * self.speed / L * self.dirn
+                dt = 0
+                if 0 <= self.t <= 1:
+                    break
+                if self.t > 1:
+                    if self.i + 2 < len(r):
+                        self.i += 1
+                        self.t -= 1
+                    else:
+                        self.t, self.dirn = 1, -1
+                        break
+                else:
+                    if self.i > 0:
+                        self.i -= 1
+                        self.t += 1
+                    else:
+                        self.t, self.dirn = 0, 1
+                        break
+        else:
+            nx = self.gx + math.cos(self.heading) * self.speed * dt
+            ny = self.gy + math.sin(self.heading) * self.speed * dt
+            half = BOAT_SHAPE[self.kind][0] / 2 + 0.8
+            hx, hy = math.cos(self.heading), math.sin(self.heading)
+            ok = all(self.city.is_water(int(nx + hx * k + dx), int(ny + hy * k + dy))
+                     for k in (-half, 0, half) for dx in (-0.8, 0, 0.8) for dy in (-0.8, 0, 0.8))
+            if ok:
+                self.gx, self.gy = nx, ny
+            else:
+                self.heading += self.rng.uniform(1.5, 3.5)
+
+    def gpos(self):
+        if self.route:
+            a, b = self.route[self.i], self.route[self.i + 1]
+            return a[0] + (b[0] - a[0]) * self.t, a[1] + (b[1] - a[1]) * self.t, \
+                (b[0] - a[0]) * self.dirn, (b[1] - a[1]) * self.dirn
+        return self.gx, self.gy, math.cos(self.heading), math.sin(self.heading)
+
+
+class CanalBoat(Mover):
+    def __init__(self, city, rng):
+        super().__init__(city, city.water_set, rng, rng.uniform(0.25, 0.4))
+        self.cur = rng.choice(city.canal_water)
+        self.prev = self.cur
+        self.nxt = self.pick()
+        self.kind = "gondola" if "venice" in city.name.lower() else "tour"
+        self.route = None
+
+    def gpos(self):
+        (ax, ay), (bx, by) = self.cur, self.nxt
+        dx, dy = bx - ax, by - ay
+        side = 0.18
+        return (ax + dx * self.t + 0.5 - dy * side, ay + dy * self.t + 0.5 + dx * side, dx, dy)
+
+
+def make_cloud(rng):
+    """A lumpy pixel-art cumulus (solid, flat underside) plus its ground shadow."""
+    w = rng.randint(80, 150)
+    h = int(w * 0.5)
+    pad = 10
+    surf = pygame.Surface((w + 2 * pad, h + 2 * pad), pygame.SRCALPHA)
+    base = pad + int(h * 0.85)
+    puffs = []
+    for i in range(rng.randint(6, 9)):
+        cx = pad + w * (0.12 + 0.76 * i / 8) + rng.uniform(-4, 4)
+        mid = 1 - abs(cx - pad - w / 2) / (w / 2)       # taller in the middle
+        r = w * (0.08 + 0.12 * mid) * rng.uniform(0.85, 1.15)
+        puffs.append((cx, base - r * 0.6 - mid * h * 0.25, r))
+    body, under, hi = (246, 247, 250, 245), (212, 220, 234, 245), (255, 255, 255, 250)
+    for cx, cy, r in puffs:
+        pygame.draw.circle(surf, body, (int(cx), int(cy)), int(r))
+    pygame.draw.rect(surf, body, (pad + int(w * 0.1), base - int(h * 0.3), int(w * 0.8), int(h * 0.3)))
+    for cx, cy, r in puffs:      # small highlight on each puff, upper-left
+        pygame.draw.circle(surf, hi, (int(cx - r * 0.35), int(cy - r * 0.4)), max(1, int(r * 0.35)))
+    surf.fill((0, 0, 0, 0), (0, base, surf.get_width(), surf.get_height()))
+    for x in range(surf.get_width()):   # shaded underside band
+        for y in range(base - 4, base):
+            if surf.get_at((x, y)).a:
+                surf.set_at((x, y), under)
+    mask = pygame.mask.from_surface(surf)
+    shadow = mask.to_surface(setcolor=(16, 24, 48, 50), unsetcolor=(0, 0, 0, 0))
+    return surf, shadow
+
+
+class Cloud:
+    def __init__(self, rng, W, H, anywhere=True):
+        self.sprite, self.shadow = make_cloud(rng)
+        self.W, self.H = W, H
+        self.rng = rng
+        self.x = rng.uniform(-200, W) if anywhere else -self.sprite.get_width() - 160
+        self.y = rng.uniform(0, H - 200)
+        self.vx = rng.uniform(4, 8)
+        self.vy = self.vx * 0.12
+
+    def update(self, dt):
+        self.x += self.vx * dt
+        self.y += self.vy * dt
+        if self.x > self.W + 200 or self.y > self.H:
+            self.x = -self.sprite.get_width() - 160
+            self.y = self.rng.uniform(-100, self.H - 300)
+
+
+# ------------------------------------------------------------- the saver ---
+def draw_panel(screen, font, lines, scale):
+    pad = 6 * scale
+    surfs = [font.render(t, False, (0, 0, 0)) for t in lines]
+    surfs = [pygame.transform.scale(t, (t.get_width() * scale, t.get_height() * scale)) for t in surfs]
+    w = max(t.get_width() for t in surfs) + pad * 2
+    h = sum(t.get_height() for t in surfs) + pad * 2
+    sw, sh = screen.get_size()
+    x, y = 16 * scale, sh - h - 16 * scale
+    b = scale
+    pygame.draw.rect(screen, (192, 192, 192), (x, y, w, h))
+    pygame.draw.rect(screen, (255, 255, 255), (x, y, w, b))
+    pygame.draw.rect(screen, (255, 255, 255), (x, y, b, h))
+    pygame.draw.rect(screen, (0, 0, 0), (x, y + h - b, w, b))
+    pygame.draw.rect(screen, (0, 0, 0), (x + w - b, y, b, h))
+    pygame.draw.rect(screen, (128, 128, 128), (x + b, y + h - 2 * b, w - 2 * b, b))
+    pygame.draw.rect(screen, (128, 128, 128), (x + w - 2 * b, y + b, b, h - 2 * b))
+    cy = y + pad
+    for i, t in enumerate(surfs):
+        if i > 0:
+            t.set_alpha(170)
+        screen.blit(t, (x + pad, cy))
+        cy += t.get_height()
+
+
+class Saver:
+    def __init__(self, screen, scale, city_secs, speed):
+        self.screen = screen
+        self.scale = scale
+        self.city_secs = city_secs
+        self.speed = speed
+        self.paths = sorted(glob.glob(os.path.join(DATA_DIR, "*.json")))
+        if not self.paths:
+            raise SystemExit("No cities found. Run fetch_cities.py first.")
+        self.order = []
+        self.font = pygame.font.Font(None, 16)
+        self.rng = random.Random()
+        sw, sh = screen.get_size()
+        self.vw = math.ceil(sw / scale)
+        self.vh = math.ceil(sh / scale)
+        self.buf = pygame.Surface(((self.vw + 1) * scale, (self.vh + 1) * scale))
+        self.next_city()
+
+    def load(self, path):
+        self.city = City(path)
+        c, rng = self.city, self.rng
+        rn, ra = c.road_graph
+        if any(ra):
+            self.cars = [GraphMover(c, c.road_graph, rng, rng.uniform(0.9, 1.7), 0.11)
+                         for _ in range(min(500, len(rn) // 3))]
+        elif c.roads:
+            self.cars = [Mover(c, c.roads, rng, rng.uniform(0.8, 1.6)) for _ in range(min(500, len(c.roads) // 4))]
+        else:
+            self.cars = []
+        for car in self.cars:
+            car.color = rng.choice(CAR_COLORS)
+        tn, ta = c.rail_graph
+        if any(ta):
+            self.trains = [GraphTrain(c, rng) for _ in range(min(6, max(1, len(tn) // 60)))]
+        elif c.rails:
+            self.trains = [Train(c, rng) for _ in range(min(6, len(c.rails) // 40))]
+        else:
+            self.trains = []
+        self.boats = [Boat(c, rng, r) for r in c.ferries if len(r) > 1][:12]
+        if c.open_water:
+            self.boats += [Boat(c, rng) for _ in range(min(30, max(3, len(c.open_water) // 100)))]
+        if len(c.canal_water) > 30:
+            self.boats += [CanalBoat(c, rng) for _ in range(min(25, len(c.canal_water) // 25))]
+        W, H = c.surface.get_size()
+        self.clouds = [Cloud(rng, W, H) for _ in range(16)]
+        self.started = time.monotonic()
+        self.cam = self.rand_point()
+        self.target = self.rand_point(far_from=self.cam)
+
+    def next_city(self):
+        if not self.order:
+            self.order = self.paths[:]
+            self.rng.shuffle(self.order)
+        self.load(self.order.pop())
+
+    def rand_point(self, far_from=None):
+        n = self.city.n
+        best = None
+        for _ in range(30):
+            gx = self.rng.uniform(n * 0.22, n * 0.78)
+            gy = self.rng.uniform(n * 0.22, n * 0.78)
+            sx, sy = self.city.proj(gx, gy)
+            pt = (sx - self.vw / 2, sy - self.vh / 2 - 30)
+            if far_from is None:
+                return self.clamp(pt)
+            dist = math.hypot(pt[0] - far_from[0], pt[1] - far_from[1])
+            if best is None or abs(dist - 700) < abs(best[0] - 700):
+                best = (dist, pt)
+        return self.clamp(best[1])
+
+    def clamp(self, pt):
+        W, H = self.city.surface.get_size()
+        return (max(0, min(W - self.vw - 2, pt[0])), max(0, min(H - self.vh - 2, pt[1])))
+
+    def update(self, dt):
+        dx = self.target[0] - self.cam[0]
+        dy = self.target[1] - self.cam[1]
+        d = math.hypot(dx, dy)
+        step = self.speed * dt
+        if d <= step:
+            self.cam = self.target
+            self.target = self.rand_point(far_from=self.cam)
+        else:
+            self.cam = (self.cam[0] + dx / d * step, self.cam[1] + dy / d * step)
+        for m in self.cars + self.trains + self.boats + self.clouds:
+            m.update(dt)
+
+    def put(self, view, wx, wy, col, limit):
+        """Plot one world pixel unless a nearer building covers it."""
+        depth = self.city.depth
+        if 0 <= wx < depth.shape[0] and 0 <= wy < depth.shape[1] and depth[wx, wy] > limit:
+            return
+        vx, vy = wx - self.ix, wy - self.iy
+        if 0 <= vx < view.get_width() and 0 <= vy < view.get_height():
+            view.set_at((vx, vy), col)
+
+    def draw_boat(self, view, b, gx, gy, hx, hy, lim):
+        """A little 3-D boat at true scale, oriented along its heading, drawn on a
+        scratch surface and then masked by the depth map (bridges, buildings)."""
+        kind = b.kind
+        L, B, hull_h, hull_c, deck_c = BOAT_SHAPE[kind]
+        hl = math.hypot(hx, hy) or 1
+        ux, uy = hx / hl, hy / hl
+        vx, vy = -uy, ux
+        p = self.city.proj
+        cx, cy = p(gx, gy, WATER_Z)
+        size = int(L * 40) + 40
+        ox, oy = int(cx) - size // 2, int(cy) - size // 2 - 20
+        tmp = pygame.Surface((size, size + 20), pygame.SRCALPHA)
+
+        def P(u, v, z):
+            sx, sy = p(gx + ux * u + vx * v, gy + uy * u + vy * v, WATER_Z + z)
+            return (sx - ox, sy - oy)
+
+        def outline(l, bm, z, bow=0.35):
+            return [P(l / 2, 0, z), P(l / 2 - bow * bm * 2, bm / 2, z), P(-l / 2, bm / 2, z),
+                    P(-l / 2, -bm / 2, z), P(l / 2 - bow * bm * 2, -bm / 2, z)]
+
+        foam = (150, 184, 226, 255)
+        if b.speed > 0.2:            # wake: two diverging lines from the stern
+            for sgn in (-1, 1):
+                pygame.draw.line(tmp, foam, P(-L / 2, sgn * B / 2, 0), P(-L / 2 - L * 0.9, sgn * B * 1.6, 0))
+            pygame.draw.line(tmp, foam, P(-L / 2, 0, 0), P(-L / 2 - L * 0.5, 0, 0))
+        pygame.draw.polygon(tmp, hull_c + (255,), outline(L, B, 0))
+        pygame.draw.polygon(tmp, deck_c + (255,), outline(L, B, hull_h))
+
+        def cabin(u0, u1, bm, z0, h, side, top):
+            pts0 = [P(u1, bm / 2, z0), P(u0, bm / 2, z0), P(u0, -bm / 2, z0), P(u1, -bm / 2, z0)]
+            pts1 = [P(u1, bm / 2, z0 + h), P(u0, bm / 2, z0 + h), P(u0, -bm / 2, z0 + h), P(u1, -bm / 2, z0 + h)]
+            for i in range(4):
+                pygame.draw.polygon(tmp, side + (255,), [pts0[i], pts0[(i + 1) % 4], pts1[(i + 1) % 4], pts1[i]])
+            pygame.draw.polygon(tmp, top + (255,), pts1)
+
+        if kind == "ferry":
+            cabin(-L * 0.35, L * 0.3, B * 0.8, hull_h, 3, (210, 214, 220), (236, 238, 240))
+            cabin(-L * 0.15, L * 0.15, B * 0.6, hull_h + 3, 2, (60, 80, 120), (220, 224, 230))
+        elif kind == "yacht":
+            cabin(-L * 0.3, L * 0.15, B * 0.7, hull_h, 2, (60, 70, 90), (246, 246, 246))
+            cabin(-L * 0.2, L * 0.02, B * 0.5, hull_h + 2, 2, (60, 70, 90), (246, 246, 246))
+        elif kind == "speed":
+            cabin(-L * 0.05, L * 0.1, B * 0.8, hull_h, 1, (50, 70, 100), (120, 160, 200))
+        elif kind == "tug":
+            cabin(-L * 0.1, L * 0.2, B * 0.6, hull_h, 3, (236, 236, 236), (200, 50, 46))
+            top = P(-L * 0.2, 0, hull_h + 5)
+            pygame.draw.line(tmp, (30, 30, 34, 255), P(-L * 0.2, 0, hull_h), top, 2)
+        elif kind == "barge":
+            cols = ((200, 60, 50), (40, 110, 170), (230, 170, 40), (60, 140, 80), (150, 150, 156))
+            n = 5
+            for i in range(n):
+                u0 = -L * 0.3 + i * L * 0.7 / n
+                c = cols[(i + int(gx * 3)) % len(cols)]
+                cabin(u0, u0 + L * 0.7 / n * 0.9, B * 0.8, hull_h, 3, shade(c, 0.8), c)
+            cabin(-L * 0.48, -L * 0.36, B * 0.7, hull_h, 6, (236, 236, 236), (210, 210, 210))
+        elif kind == "sail":
+            mast = P(L * 0.05, 0, hull_h)
+            top = P(L * 0.05, 0, hull_h + 16)
+            pygame.draw.line(tmp, (120, 100, 80, 255), mast, top)
+            pygame.draw.polygon(tmp, (252, 252, 250, 255), [top, P(-L * 0.4, 0, hull_h + 1), mast])
+            pygame.draw.polygon(tmp, (236, 236, 240, 255), [P(L * 0.08, 0, hull_h + 13),
+                                                          P(L * 0.45, 0, hull_h + 1), mast])
+        elif kind == "gondola":
+            pygame.draw.line(tmp, (24, 24, 28, 255), P(L / 2, 0, hull_h), P(L / 2 + 0.03, 0, hull_h + 3))
+            g = P(-L * 0.3, 0, hull_h)
+            pygame.draw.line(tmp, (240, 240, 240, 255), g, (g[0], g[1] - 3))
+            tmp.set_at((int(g[0]), int(g[1] - 4)), (230, 200, 160, 255))
+            pygame.draw.line(tmp, (120, 90, 60, 255), (g[0], g[1] - 2), P(-L * 0.5, B, 0))
+        elif kind == "tour":
+            cabin(-L * 0.4, L * 0.35, B * 0.85, hull_h, 2, (170, 210, 230), (210, 232, 242))
+
+        # hide pixels covered by nearer buildings / bridge decks
+        depth = self.city.depth
+        x0, y0 = max(0, ox), max(0, oy)
+        x1 = min(depth.shape[0], ox + tmp.get_width())
+        y1 = min(depth.shape[1], oy + tmp.get_height())
+        if x1 > x0 and y1 > y0:
+            alpha = pygame.surfarray.pixels_alpha(tmp)
+            region = depth[x0:x1, y0:y1] > lim
+            alpha[x0 - ox:x1 - ox, y0 - oy:y1 - oy][region] = 0
+            del alpha
+        view.blit(tmp, (ox - self.ix, oy - self.iy))
+
+    def visible(self, sx, sy, m=8):
+        return self.ix - m < sx < self.ix + self.vw + m and self.iy - m < sy < self.iy + self.vh + m
+
+    def draw(self, now):
+        s = self.scale
+        cx, cy = self.cam
+        ix, iy = int(cx), int(cy)
+        self.ix, self.iy = ix, iy
+        fx, fy = cx - ix, cy - iy
+        W, H = self.city.surface.get_size()
+        rect = pygame.Rect(ix, iy, min(self.vw + 1, W - ix), min(self.vh + 1, H - iy))
+        view = self.city.surface.subsurface(rect).copy()
+        p = self.city.proj
+
+        # water sparkle
+        t = now * 0.8
+        for (x, y) in self.city.water:
+            sx, sy = p(x + 0.5, y + 0.5, WATER_Z)
+            if not self.visible(sx, sy, 20):
+                continue
+            ph = math.sin(t + (x * 12.9898 + y * 78.233)) * 0.5 + 0.5
+            lim = x + y + 1
+            if ph > 0.82:
+                ox = int(((x * 7 + y * 13) % 9) - 4)
+                wy = int(sy) - 1 + (x % 3) - 1
+                for k in range(3):
+                    self.put(view, int(sx) + ox + k, wy, (200, 226, 255), lim)
+            elif ph < 0.12:
+                ox = int(((x * 5 + y * 3) % 7) - 3)
+                for k in range(4):
+                    self.put(view, int(sx) + ox + k, int(sy) + 1, (24, 64, 128), lim)
+
+        # boats
+        for b in self.boats:
+            gx, gy, hx, hy = b.gpos()
+            if not self.city.is_water(int(gx), int(gy)):
+                continue
+            sx, sy = p(gx, gy, WATER_Z)
+            if not self.visible(sx, sy):
+                continue
+            lim = int(gx) + int(gy)     # strictly behind: bridges in this tile hide the boat
+            self.draw_boat(view, b, gx, gy, hx, hy, lim)
+
+        # trains
+        for tr in self.trains:
+            trail = tr.trail
+            lim = tr.depth_limit()
+            for k in range(tr.cars):
+                i = len(trail) - 1 - k * 8
+                if i < 1:
+                    break
+                (ax, ay), (bx, by) = trail[i], trail[max(0, i - 6)]
+                if not self.visible(ax, ay, 20):
+                    continue
+                for j in range(7):
+                    qx = int(ax + (bx - ax) * j / 6)
+                    qy = int(ay + (by - ay) * j / 6)
+                    col = shade(tr.color, 0.8) if k == 0 and j < 2 else tr.color
+                    self.put(view, qx, qy - 2, col, lim)
+                    self.put(view, qx, qy - 1, col, lim)
+                    self.put(view, qx, qy, (50, 50, 56), lim)
+
+        # cars
+        for c in self.cars:
+            (sx, sy), (dx, dy) = c.pos()
+            if not self.visible(sx, sy, 4):
+                continue
+            lim = c.depth_limit()
+            sdx, sdy = dx - dy, (dx + dy) / 2
+            w = 3 if abs(sdx) > abs(sdy) * 1.2 else 2
+            bx, by = int(sx) - 1, int(sy) - 1
+            for py in range(3):
+                col = c.color if py < 2 else (30, 30, 30)
+                for px in range(w):
+                    self.put(view, bx + px, by + py, col, lim)
+
+        for cl in self.clouds:
+            view.blit(cl.shadow, (int(cl.x + 70 - ix), int(cl.y + 150 - iy)))
+        for cl in self.clouds:
+            view.blit(cl.sprite, (int(cl.x - ix), int(cl.y - iy)))
+
+        pygame.transform.scale(view, (view.get_width() * s, view.get_height() * s),
+                               self.buf.subsurface((0, 0, view.get_width() * s, view.get_height() * s)))
+        self.screen.blit(self.buf, (-int(fx * s), -int(fy * s)))
+
+        lat, lon = self.city.data["lat"], self.city.data["lon"]
+        draw_panel(self.screen, self.font,
+                   [self.city.name,
+                    f"{abs(lat):.3f} {'N' if lat >= 0 else 'S'}, {abs(lon):.3f} {'E' if lon >= 0 else 'W'}"
+                    "   -   map data (c) OpenStreetMap contributors"],
+                   max(1, s))
+
+        el = now - self.started
+        fade = 0
+        if el < 1.5:
+            fade = 1 - el / 1.5
+        elif el > self.city_secs - 1.5:
+            fade = min(1, (el - (self.city_secs - 1.5)) / 1.5)
+        if fade > 0:
+            veil = pygame.Surface(self.screen.get_size())
+            veil.set_alpha(int(255 * fade))
+            self.screen.blit(veil, (0, 0))
+        if el > self.city_secs:
+            self.next_city()
+
+
+def main():
+    args = sys.argv[1:]
+    if "--prerender" in args:
+        pygame.init()
+        pygame.display.set_mode((1, 1), pygame.HIDDEN)
+        for path in sorted(glob.glob(os.path.join(DATA_DIR, "*.json"))):
+            t0 = time.time()
+            City(path)
+            print(f"rendered {os.path.basename(path)} in {time.time() - t0:.1f}s", flush=True)
+        return
+    if "--snapshot" in args:
+        i = args.index("--snapshot")
+        out = args[i + 1]
+        which = args[i + 2] if len(args) > i + 2 and not args[i + 2].startswith("--") else None
+        pygame.init()
+        screen = pygame.display.set_mode((1920, 1080), pygame.HIDDEN)
+        sv = Saver(screen, 2, 1e9, 14)
+        if which:
+            match = [p for p in sv.paths if which.lower() in os.path.basename(p).lower()]
+            sv.load(match[0])
+        for a in args:
+            if a.startswith("--at="):
+                gx, gy = (float(v) for v in a[5:].split(","))
+                sx, sy = sv.city.proj(gx, gy)
+                sv.cam = sv.clamp((sx - sv.vw / 2, sy - sv.vh / 2))
+        for _ in range(60):
+            sv.update(0.05)
+        sv.started = time.monotonic() - 5
+        sv.draw(time.monotonic())
+        pygame.image.save(screen, out)
+        if "--full" in args:
+            pygame.image.save(sv.city.surface, out.replace(".png", "-full.png"))
+        return
+
+    scale = 2
+    for a in args:
+        if a.startswith("--scale="):
+            scale = int(a.split("=")[1])
+    pygame.init()
+    pygame.mouse.set_visible(False)
+    if os.environ.get("SDL_WINDOWID"):
+        screen = pygame.display.set_mode((0, 0))
+    elif "--fullscreen" in args:
+        screen = pygame.display.set_mode((0, 0), pygame.FULLSCREEN)
+    else:
+        pygame.mouse.set_visible(True)
+        screen = pygame.display.set_mode((1280, 720))
+        pygame.display.set_caption("City Scroller")
+    if screen.get_height() < 600 and scale > 1:
+        scale = 1      # small preview window in the settings dialog
+    saver = Saver(screen, scale, city_secs=120, speed=12)
+    clock = pygame.time.Clock()
+    last = time.monotonic()
+    while True:
+        for ev in pygame.event.get():
+            if ev.type == pygame.QUIT or (ev.type == pygame.KEYDOWN and ev.key in (pygame.K_ESCAPE, pygame.K_q)):
+                return
+            if ev.type == pygame.KEYDOWN and ev.key in (pygame.K_n, pygame.K_SPACE):
+                saver.next_city()
+        now = time.monotonic()
+        dt = min(0.1, now - last)
+        last = now
+        saver.update(dt)
+        saver.draw(now)
+        pygame.display.flip()
+        clock.tick(30)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except SystemExit:
+        raise
+    except BaseException:
+        import traceback
+        traceback.print_exc(file=_logf)
+        raise
