@@ -39,7 +39,7 @@ import pygame  # noqa: E402
 
 DATA_DIR = os.path.expanduser("~/.local/share/city-scroller/cities")
 CACHE_DIR = os.path.expanduser("~/.cache/city-scroller")
-RENDER_VERSION = 17
+RENDER_VERSION = 18
 
 TW, TH = 32, 16          # tile diamond size in base pixels
 HW, HH = TW // 2, TH // 2
@@ -203,6 +203,7 @@ class CityRenderer:
         self.p = Proj(self.n)
         self.rng = random.Random(self.name)
         self.season = data.get("_season", "summer")
+        self.emitters = []          # (gx, gy, z px, depth limit) of roof vents / chimneys
         self.road_lines = []
         self.road_meta = []          # parallel to road_lines: (oneway, lanes)
         roads_in = data.get("roads") or []
@@ -1234,6 +1235,10 @@ class CityRenderer:
         rng = b["rng"]
         p = self.p
         kind = b["kind"]
+        # remember some roof vents (grid coords + roof height) for winter steam
+        if (x, y) == b.get("center") and kind not in ("stadium", "greenhouse", "garage") and \
+                (x * 131 + y * 71) % 100 < 40:
+            self.emitters.append((x + 0.5, y + 0.5, int(h) + 2, x + y + 1))
         if kind == "tower":
             if rng.random() < 0.07:
                 self.box(s, x + 0.35, y + 0.35, x + 0.6, y + 0.6, h, 4, (170, 170, 170))
@@ -1409,6 +1414,7 @@ class CityRenderer:
         pygame.draw.polygon(s, (70, 60, 52), [(sx - 4, sy - 9), (sx + 3, sy - 9), (sx, sy - 12)])
 
     def chimney(self, s, gx, gy, z, height):
+        self.emitters.append((gx, gy, int(z + height) + 1, int(gx) + int(gy) + 1))
         sx, sy = self.p(gx, gy, z)
         sx, sy = int(sx), int(sy)
         hh = int(height)
@@ -1624,12 +1630,28 @@ class City:
             self.surface = pygame.image.load(cache)
             depth = pygame.image.load(dcache)
         else:
-            for old in glob.glob(os.path.join(CACHE_DIR, f"{glob.escape(base)}-v*.png")):
+            for old in glob.glob(os.path.join(CACHE_DIR, f"{glob.escape(base)}-v*.png")) + \
+                    glob.glob(os.path.join(CACHE_DIR, f"{glob.escape(base)}-v*.json")):
                 os.remove(old)
-            self.surface, depth = CityRenderer(self.data).render()
+            r = CityRenderer(self.data)
+            self.surface, depth = r.render()
             pygame.image.save(self.surface, cache)
             pygame.image.save(depth, dcache)
+            with open(cache.replace(".png", "-vents.json"), "w") as f:
+                json.dump(r.emitters, f)
         self.depth = pygame.surfarray.array_red(depth)   # indexed [x, y]
+        try:
+            with open(cache.replace(".png", "-vents.json")) as f:
+                vents = json.load(f)
+        except (OSError, ValueError):
+            vents = []
+        self.vents = []
+        for gx, gy, z, lim in vents:
+            sx, sy = self.proj(gx, gy, z)
+            sx, sy = int(sx), int(sy)
+            # skip vents hidden behind something nearer
+            if 0 <= sx < self.depth.shape[0] and 0 <= sy < self.depth.shape[1] and self.depth[sx, sy] <= lim:
+                self.vents.append((sx, sy, (sx * 7 + sy * 13) % 100 / 100.0))
         self._lights = None
         rgb = pygame.surfarray.array3d(self.surface).astype("int16")
         self.watermask = (rgb[..., 2] > rgb[..., 0] + 50) & (rgb[..., 2] > rgb[..., 1] + 20)
@@ -1791,6 +1813,33 @@ def sky(elev):
                 break
     night = max(0.0, min(1.0, (1 - elev) / 8))     # lights on from ~sunset, full by -7 deg
     return tint, night
+
+
+SEASON_LIGHT = {   # (daylight multiply, haze added) per season
+    "winter": ((226, 232, 248), (16, 17, 22)),
+    "snow": ((226, 232, 248), (16, 17, 22)),
+    "autumn": ((255, 238, 214), (8, 5, 0)),
+    "spring": ((246, 255, 242), (5, 7, 4)),
+    "summer": ((255, 253, 246), (0, 0, 0)),
+}
+
+_STEAM = None
+
+
+def steam_sprites():
+    """puff[radius 1..5][alpha level 0..5] soft white circles."""
+    global _STEAM
+    if _STEAM is None:
+        _STEAM = {}
+        for r in range(1, 6):
+            _STEAM[r] = []
+            for a in range(6):
+                surf = pygame.Surface((2 * r + 1, 2 * r + 1), pygame.SRCALPHA)
+                pygame.draw.circle(surf, (246, 248, 252, 70 + a * 30), (r, r), r)
+                if r >= 2:   # brighter core
+                    pygame.draw.circle(surf, (255, 255, 255, min(255, 90 + a * 32)), (r - 1, r - 1), r // 2)
+                _STEAM[r].append(surf)
+    return _STEAM
 
 
 def left_hand_traffic(lat, lon):
@@ -2260,6 +2309,7 @@ class Saver:
         self.started = time.monotonic()
         self.sky_t = -1e9
         self.tint = None
+        self.haze = (0, 0, 0)
         self.cam = self.rand_point()
         self.target = self.rand_point(far_from=self.cam)
 
@@ -2301,14 +2351,15 @@ class Saver:
         for m in self.cars + self.trains + self.boats + self.clouds + self.flocks:
             m.update(dt)
 
-    def solid(self, size, col):
+    def solid(self, size, col, slot=0):
         """Cached solid-colour surface (for fast multiply/add blits)."""
         key = (size, col)
-        c = getattr(self, "_solid", None)
+        cache = self.__dict__.setdefault("_solids", {})
+        c = cache.get(slot)
         if c is None or c[0] != key:
             surf = pygame.Surface(size)
             surf.fill(col)
-            self._solid = c = (key, surf)
+            cache[slot] = c = (key, surf)
         return c[1]
 
     def put_water(self, view, wx, wy, col, limit):
@@ -2493,6 +2544,21 @@ class Saver:
                 for px in range(w):
                     self.put(view, bx + px, by + py, col, lim)
 
+        # winter steam from roof vents and chimneys (stateless: puffs are a function of time)
+        if self.city.season in ("winter", "snow") and self.city.vents:
+            puffs = steam_sprites()
+            vw, vh = view.get_size()
+            for sx, sy, ph in self.city.vents:
+                vx, vy = sx - ix, sy - iy
+                if not (-30 <= vx < vw + 10 and -10 <= vy < vh + 40):
+                    continue
+                for k in range(4):
+                    age = (now * 0.28 + ph + k / 4) % 1.0
+                    r = 1 + int(age * 4.9)
+                    a = int((1 - age) * 5.99)
+                    spr = puffs[r][a]
+                    view.blit(spr, (int(vx + age * 9 - r), int(vy - age * 16 - r)))
+
         # time of day at this city (re-evaluated every 20 s)
         if now - self.sky_t > 20:
             self.sky_t = now
@@ -2500,6 +2566,11 @@ class Saver:
                 sun_elevation(self.city.data["lat"], self.city.data["lon"])
             tint, self.night = sky(elev)
             self.sun_up = elev > 0
+            # seasonal light: pale, cool, hazy winter days; golden autumn; fresh spring
+            mult, haze = SEASON_LIGHT.get(self.city.season, ((255, 255, 255), (0, 0, 0)))
+            tint = tuple(a * b // 255 for a, b in zip(tint, mult))
+            day = 1 - self.night
+            self.haze = tuple(int(h * day) for h in haze)
             if tint != getattr(self, "tint", None):
                 self.tint = tint
                 ct = tuple(min(255, int(c * 1.15) + 12) for c in tint)   # clouds catch a bit more light
@@ -2516,6 +2587,8 @@ class Saver:
         # (blitting a solid surface is ~150x faster than Surface.fill with a blend flag)
         if tint != (255, 255, 255):
             view.blit(self.solid(view.get_size(), tint), (0, 0), special_flags=pygame.BLEND_RGB_MULT)
+        if any(self.haze):
+            view.blit(self.solid(view.get_size(), self.haze, 1), (0, 0), special_flags=pygame.BLEND_RGB_ADD)
         if night > 0.02:
             vr = pygame.Rect(ix, iy, view.get_width(), view.get_height()).clip(
                 pygame.Rect((0, 0), self.city.surface.get_size()))
