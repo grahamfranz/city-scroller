@@ -39,7 +39,7 @@ import pygame  # noqa: E402
 
 DATA_DIR = os.path.expanduser("~/.local/share/city-scroller/cities")
 CACHE_DIR = os.path.expanduser("~/.cache/city-scroller")
-RENDER_VERSION = 16
+RENDER_VERSION = 17
 
 TW, TH = 32, 16          # tile diamond size in base pixels
 HW, HH = TW // 2, TH // 2
@@ -269,7 +269,7 @@ class CityRenderer:
             s.set_at((int(sx), int(sy)), rng.choice(colors))
 
     SEASON_GROUND = {"spring": ((112, 172, 78), 0.25), "autumn": ((150, 140, 70), 0.35),
-                     "winter": ((128, 124, 98), 0.5), "snow": ((234, 238, 244), 0.86)}
+                     "winter": ((152, 138, 96), 0.68), "snow": ((234, 238, 244), 0.86)}
 
     def sc(self, c):
         """A single green colour, recoloured for the season (same rule as season_ground)."""
@@ -1664,6 +1664,12 @@ class City:
             lit = (rgb[..., 0] == 250) & (rgb[..., 1] == 230) & (rgb[..., 2] == 150)
             del rgb
             arr = np.zeros(lit.shape + (3,), dtype=np.int16)
+            # snow stays bright at night (reflected city light): bluish-white ground
+            rgb = pygame.surfarray.pixels3d(self.surface)
+            r, g, b = (rgb[..., i].astype(np.int16) for i in range(3))
+            snow = (r > 200) & (b >= r + 4) & (g >= r)
+            del rgb, r, g, b
+            arr[snow] = (70, 80, 100)
             arr[lit] = (255, 214, 120)
             depth = self.depth
             W, H = lit.shape
