@@ -11,8 +11,11 @@ city's latitude/longitude and the current date and time, so you get daylight, a 
 dusk, or night with lit windows, street lamps and car headlights.
 The season follows the date too (flipped for the southern hemisphere): blossom in spring,
 autumn colours, bare trees in winter, and snow in cities where winters are snowy.
-Birds and gulls cross the sky by day, steam rises from rooftops in winter, and now and
-then a city gets an overcast spell of rain (or falling snow in cold winters).
+Birds and gulls cross the sky by day and steam rises from rooftops in winter.
+The weather is the city's real current weather (clear, overcast, fog, drizzle, rain, snow,
+thunderstorms) from [Open-Meteo](https://open-meteo.com/) (free, no key; only the city's
+coordinates are sent, and results are cached for 30 minutes). Offline, it falls back to
+occasional random weather.
 
 ## Files
 - `fetch_cities.py`: downloads OSM data (Overpass API) for each city in `cities.txt` and

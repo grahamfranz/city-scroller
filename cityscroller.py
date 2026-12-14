@@ -1828,6 +1828,50 @@ def sky(elev):
     return tint, night
 
 
+WEATHER_URL = ("https://api.open-meteo.com/v1/forecast?latitude={lat:.3f}&longitude={lon:.3f}"
+               "&current=weather_code,cloud_cover")
+WEATHER_TTL = 30 * 60
+
+
+def weather_from_wmo(code, cover):
+    """WMO weather code -> (kind, amount).  kind None = clear."""
+    table = {3: ("cloudy", 1), 45: ("fog", 1), 48: ("fog", 1),
+             51: ("rain", 0.45), 53: ("rain", 0.6), 55: ("rain", 0.8), 56: ("rain", 0.6), 57: ("rain", 0.8),
+             61: ("rain", 0.7), 63: ("rain", 1.0), 65: ("rain", 1.5), 66: ("rain", 0.8), 67: ("rain", 1.3),
+             71: ("snow", 0.6), 73: ("snow", 1.0), 75: ("snow", 1.5), 77: ("snow", 0.6),
+             80: ("rain", 0.8), 81: ("rain", 1.2), 82: ("rain", 1.6), 85: ("snow", 1.0), 86: ("snow", 1.5),
+             95: ("storm", 1.5), 96: ("storm", 1.5), 99: ("storm", 1.7)}
+    if code in table:
+        return table[code]
+    return ("cloudy", 1) if (cover or 0) >= 85 else (None, 1)
+
+
+def fetch_weather(name, lat, lon):
+    """Current weather for a city from Open-Meteo (free, no key; only the city's
+    coordinates are sent).  Cached for 30 min.  Returns (kind, amount) or raises."""
+    import urllib.request
+    path = os.path.join(CACHE_DIR, "weather.json")
+    try:
+        with open(path) as f:
+            cache = json.load(f)
+    except (OSError, ValueError):
+        cache = {}
+    hit = cache.get(name)
+    if hit and time.time() - hit["t"] < WEATHER_TTL:
+        return tuple(hit["w"])
+    req = urllib.request.Request(WEATHER_URL.format(lat=lat, lon=lon),
+                                 headers={"User-Agent": "city-scroller-screensaver/1.0"})
+    with urllib.request.urlopen(req, timeout=6) as r:
+        cur = json.load(r)["current"]
+    w = weather_from_wmo(cur.get("weather_code"), cur.get("cloud_cover"))
+    cache[name] = {"t": time.time(), "w": list(w), "code": cur.get("weather_code")}
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(cache, f)
+    os.replace(tmp, path)
+    return w
+
+
 SEASON_LIGHT = {   # (daylight multiply, haze added) per season
     "winter": ((226, 232, 248), (16, 17, 22)),
     "snow": ((226, 232, 248), (16, 17, 22)),
@@ -2317,10 +2361,27 @@ class Saver:
         W, H = c.surface.get_size()
         self.clouds = [Cloud(rng, W, H) for _ in range(16)]
         self.flocks = [Flock(self, rng) for _ in range(3)]
-        self.weather = self.pick_weather(rng)
-        # precipitation particles in view space: (x, y phase, speed factor)
-        self.drops = [(rng.uniform(-60, self.vw + 20), rng.uniform(0, 1), rng.uniform(0.75, 1.25))
-                      for _ in range(450 if self.weather == "rain" else 1000)]
+        self.weather, self.wx_amount = None, 1
+        self.drops = []
+        self.next_flash = 0
+        if self.weather_override:
+            w = None if self.weather_override == "clear" else self.weather_override
+            self.set_weather((w, 1.0))
+        else:
+            # real weather in the background; random weather if offline / it fails
+            import threading
+            self._wx = None
+            city = c
+
+            def job():
+                try:
+                    res = fetch_weather(city.name, city.data["lat"], city.data["lon"])
+                except Exception as e:          # offline, timeout, bad reply...
+                    print(f"weather fetch failed ({e}); using random weather", file=sys.stderr, flush=True)
+                    res = self.pick_weather(random.Random())
+                if self.city is city:
+                    self._wx = res
+            threading.Thread(target=job, daemon=True).start()
         free = [b for b in self.boats if isinstance(b, Boat)]
         for b in free:
             b.others = free
@@ -2366,26 +2427,49 @@ class Saver:
             self.target = self.rand_point(far_from=self.cam)
         else:
             self.cam = (self.cam[0] + dx / d * step, self.cam[1] + dy / d * step)
+        if getattr(self, "_wx", None) is not None:
+            self.set_weather(self._wx)
+            self._wx = None
         for m in self.cars + self.trains + self.boats + self.clouds + self.flocks:
             m.update(dt)
 
     def pick_weather(self, rng):
-        """Usually clear; now and then rain, or snowfall in cold winters."""
-        if self.weather_override:
-            return None if self.weather_override == "clear" else self.weather_override
+        """Random fallback: usually clear; now and then rain, or snowfall in cold winters."""
         if rng.random() > 0.3:
-            return None
+            return (None, 1)
         season = self.city.season
         if season == "snow":
-            return "snow" if rng.random() < 0.85 else "rain"
+            return ("snow", 1.0) if rng.random() < 0.85 else ("rain", 1.0)
         if season == "winter" and abs(self.city.data["lat"]) > 38 and rng.random() < 0.2:
-            return "snow"
-        return "rain"
+            return ("snow", 1.0)
+        return ("rain", 1.0)
+
+    def set_weather(self, w):
+        kind, amount = w
+        self.weather, self.wx_amount = kind, amount
+        rng = self.rng
+        n = {"rain": 300, "storm": 300, "snow": 650}.get(kind, 0)
+        n = int(n * amount)
+        # precipitation particles in view space: (x, y phase, speed factor)
+        self.drops = [(rng.uniform(-60, self.vw + 20), rng.uniform(0, 1), rng.uniform(0.75, 1.25))
+                      for _ in range(n)]
+        self.sky_t = -1e9        # re-evaluate the light now
+        self.tint = None
 
     def draw_weather(self, view, now):
         vw, vh = view.get_size()
         night = self.night
-        if self.weather == "rain":
+        if self.weather == "fog":
+            k = int(70 * (1 - 0.6 * night))
+            view.blit(self.solid((vw, vh), (205, 205, 205), 2), (0, 0), special_flags=pygame.BLEND_RGB_MULT)
+            view.blit(self.solid((vw, vh), (k, k, k + 4), 3), (0, 0), special_flags=pygame.BLEND_RGB_ADD)
+            return
+        if self.weather == "storm" and now > self.next_flash:   # lightning
+            if now < self.next_flash + 0.12 or self.next_flash + 0.22 < now < self.next_flash + 0.3:
+                view.blit(self.solid((vw, vh), (90, 90, 104), 3), (0, 0), special_flags=pygame.BLEND_RGB_ADD)
+            elif now > self.next_flash + 0.3:
+                self.next_flash = now + self.rng.uniform(6, 20)
+        if self.weather in ("rain", "storm"):
             col = (150, 166, 190) if night > 0.5 else (196, 206, 222)
             span = vh + 40
             for x0, ph, k in self.drops:
@@ -2683,12 +2767,12 @@ class Saver:
                     sx, sy = p(gx, gy, WATER_Z)
                     self.put(view, int(sx), int(sy) - 3, (255, 236, 170), int(gx) + int(gy))
 
-        if self.sun_up and self.weather != "rain":   # birds fly by day, under the clouds
+        if self.sun_up and self.weather in (None, "cloudy"):   # birds fly by day, under the clouds
             for fl in self.flocks:
                 fl.draw(view, now, tint)
         for cl in self.clouds:      # clouds last: above the lights, pre-tinted
             view.blit(cl.lit, (int(cl.x - ix), int(cl.y - iy)))
-        if self.weather:
+        if self.weather and self.weather != "cloudy":
             self.draw_weather(view, now)
 
         pygame.transform.scale(view, (view.get_width() * s, view.get_height() * s),
@@ -2741,7 +2825,10 @@ def main():
                 Saver.weather_override = a[10:]
         sv = Saver(screen, 2, 1e9, 14)
         if which:
-            match = [p for p in sv.paths if which.lower() in os.path.basename(p).lower()]
+            key = which.lower().replace(" ", "_")
+            match = [p for p in sv.paths if key in os.path.basename(p).lower()]
+            if not match:
+                sys.exit(f"no city matching {which!r}")
             sv.load(match[0])
         for a in args:
             if a.startswith("--at="):
