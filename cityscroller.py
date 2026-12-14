@@ -8,7 +8,8 @@ xscreensaver hack (draws into $XSCREENSAVER_WINDOW).
     cityscroller.py                 windowed preview (N/Space = next city, Esc = quit)
     cityscroller.py --fullscreen [--scale=3]
     cityscroller.py --prerender     render & cache every city image, then exit
-    cityscroller.py --snapshot OUT.png [CITY] [--full]   render one view to a PNG
+    cityscroller.py --snapshot OUT.png [CITY] [--full] [--sun=DEG]   render one view to a PNG
+                    (--sun forces the sun elevation, e.g. --sun=-12 for night)
 """
 import glob
 import json
@@ -1541,6 +1542,7 @@ class City:
             pygame.image.save(self.surface, cache)
             pygame.image.save(depth, dcache)
         self.depth = pygame.surfarray.array_red(depth)   # indexed [x, y]
+        self._lights = None
         rgb = pygame.surfarray.array3d(self.surface).astype("int16")
         self.watermask = (rgb[..., 2] > rgb[..., 0] + 50) & (rgb[..., 2] > rgb[..., 1] + 20)
         del rgb
@@ -1563,6 +1565,52 @@ class City:
         self.rail_graph = build_graph([pc for pts in self.data.get("rails") or []
                                        for pc in clip_polyline(pts, n)])
         self.left_hand = left_hand_traffic(self.data["lat"], self.data["lon"])
+
+    @property
+    def lights(self):
+        """Emissive layer for night: lit windows + street-lamp pools, black elsewhere.
+        Added on top of the darkened view.  Built on first use."""
+        if self._lights is None:
+            import numpy as np
+            rgb = pygame.surfarray.pixels3d(self.surface)
+            lit = (rgb[..., 0] == 250) & (rgb[..., 1] == 230) & (rgb[..., 2] == 150)
+            del rgb
+            arr = np.zeros(lit.shape + (3,), dtype=np.int16)
+            arr[lit] = (255, 214, 120)
+            depth = self.depth
+            W, H = lit.shape
+            pool = ((0, 0, 150, 120, 70), (1, 0, 80, 62, 34), (-1, 0, 80, 62, 34),
+                    (0, 1, 70, 54, 30), (0, -1, 70, 54, 30), (2, 0, 34, 26, 14), (-2, 0, 34, 26, 14),
+                    (1, 1, 34, 26, 14), (-1, 1, 34, 26, 14), (1, -1, 34, 26, 14), (-1, -1, 34, 26, 14),
+                    (3, 0, 16, 12, 6), (-3, 0, 16, 12, 6), (0, 2, 16, 12, 6))
+            n = self.n
+            for rc, pts in self.data.get("roads", ()):
+                off = ROAD_W[rc] + 0.07
+                carry = 0.0
+                side = 1
+                for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+                    L = math.hypot(x1 - x0, y1 - y0)
+                    if L < 1e-6:
+                        continue
+                    ux, uy = (x1 - x0) / L, (y1 - y0) / L
+                    t = carry
+                    while t < L:
+                        gx = x0 + ux * t - uy * off * side
+                        gy = y0 + uy * t + ux * off * side
+                        side = -side
+                        t += 1.4
+                        if not (0 <= gx < n and 0 <= gy < n):
+                            continue
+                        sx, sy = self.proj(gx, gy)
+                        lim = int(gx) + int(gy) + 1
+                        for dx, dy, r, g, b in pool:
+                            px, py = int(sx) + dx, int(sy) + dy
+                            if 0 <= px < W and 0 <= py < H and depth[px, py] <= lim:
+                                arr[px, py] += (r, g, b)
+                    carry = t - L
+            np.clip(arr, 0, 255, out=arr)
+            self._lights = pygame.surfarray.make_surface(arr.astype(np.uint8))
+        return self._lights
 
     def is_water(self, x, y):
         return 0 <= x < self.n and 0 <= y < self.n and self.tiles[y][x] == WATER
@@ -1588,6 +1636,50 @@ def build_graph(lines):
                 adj[i].append(prev)
             prev = i
     return nodes, adj
+
+
+def sun_elevation(lat, lon, when=None):
+    """Solar elevation in degrees for a place, from the real UTC clock
+    (NOAA-style approximation, good to well under a degree)."""
+    import datetime as _dt
+    t = when or _dt.datetime.now(_dt.timezone.utc)
+    n = t.timetuple().tm_yday
+    hours = t.hour + t.minute / 60 + t.second / 3600
+    g = 2 * math.pi / 365 * (n - 1 + (hours - 12) / 24)
+    eqt = 229.18 * (0.000075 + 0.001868 * math.cos(g) - 0.032077 * math.sin(g)
+                    - 0.014615 * math.cos(2 * g) - 0.040849 * math.sin(2 * g))
+    decl = (0.006918 - 0.399912 * math.cos(g) + 0.070257 * math.sin(g) - 0.006758 * math.cos(2 * g)
+            + 0.000907 * math.sin(2 * g) - 0.002697 * math.cos(3 * g) + 0.00148 * math.sin(3 * g))
+    solar_min = hours * 60 + eqt + 4 * lon
+    ha = math.radians(solar_min / 4 - 180)
+    la = math.radians(lat)
+    se = math.sin(la) * math.sin(decl) + math.cos(la) * math.cos(decl) * math.cos(ha)
+    return math.degrees(math.asin(max(-1.0, min(1.0, se))))
+
+
+SKY_KEYS = (   # sun elevation -> multiply tint
+    (12, (255, 255, 255)),
+    (3, (255, 226, 190)),
+    (-1, (236, 168, 140)),
+    (-5, (120, 110, 160)),
+    (-9, (72, 82, 138)),
+)
+
+
+def sky(elev):
+    """(tint colour, night 0..1) for a solar elevation."""
+    if elev >= SKY_KEYS[0][0]:
+        tint = SKY_KEYS[0][1]
+    elif elev <= SKY_KEYS[-1][0]:
+        tint = SKY_KEYS[-1][1]
+    else:
+        for (e0, c0), (e1, c1) in zip(SKY_KEYS, SKY_KEYS[1:]):
+            if e1 <= elev <= e0:
+                f = (e0 - elev) / (e0 - e1)
+                tint = tuple(int(a + (b - a) * f) for a, b in zip(c0, c1))
+                break
+    night = max(0.0, min(1.0, (1 - elev) / 8))     # lights on from ~sunset, full by -7 deg
+    return tint, night
 
 
 def left_hand_traffic(lat, lon):
@@ -1932,6 +2024,8 @@ def draw_panel(screen, font, lines, scale):
 
 
 class Saver:
+    sun_override = None     # degrees; set by --sun= for testing
+
     def __init__(self, screen, scale, city_secs, speed):
         self.screen = screen
         self.scale = scale
@@ -1980,6 +2074,8 @@ class Saver:
         for b in free:
             b.others = free
         self.started = time.monotonic()
+        self.sky_t = -1e9
+        self.tint = None
         self.cam = self.rand_point()
         self.target = self.rand_point(far_from=self.cam)
 
@@ -2020,6 +2116,16 @@ class Saver:
             self.cam = (self.cam[0] + dx / d * step, self.cam[1] + dy / d * step)
         for m in self.cars + self.trains + self.boats + self.clouds:
             m.update(dt)
+
+    def solid(self, size, col):
+        """Cached solid-colour surface (for fast multiply/add blits)."""
+        key = (size, col)
+        c = getattr(self, "_solid", None)
+        if c is None or c[0] != key:
+            surf = pygame.Surface(size)
+            surf.fill(col)
+            self._solid = c = (key, surf)
+        return c[1]
 
     def put_water(self, view, wx, wy, col, limit):
         """A water glint: only where the map actually shows water (not on a
@@ -2188,11 +2294,13 @@ class Saver:
                     self.put(view, qx, qy, (50, 50, 56), lim)
 
         # cars
+        lamps = []
         for c in self.cars:
             (sx, sy), (dx, dy) = c.pos()
             if not self.visible(sx, sy, 4):
                 continue
             lim = c.depth_limit()
+            lamps.append((sx, sy, dx, dy, lim))
             sdx, sdy = dx - dy, (dx + dy) / 2
             w = 3 if abs(sdx) > abs(sdy) * 1.2 else 2
             bx, by = int(sx) - 1, int(sy) - 1
@@ -2201,10 +2309,62 @@ class Saver:
                 for px in range(w):
                     self.put(view, bx + px, by + py, col, lim)
 
-        for cl in self.clouds:
-            view.blit(cl.shadow, (int(cl.x + 70 - ix), int(cl.y + 150 - iy)))
-        for cl in self.clouds:
-            view.blit(cl.sprite, (int(cl.x - ix), int(cl.y - iy)))
+        # time of day at this city (re-evaluated every 20 s)
+        if now - self.sky_t > 20:
+            self.sky_t = now
+            elev = self.sun_override if self.sun_override is not None else \
+                sun_elevation(self.city.data["lat"], self.city.data["lon"])
+            tint, self.night = sky(elev)
+            self.sun_up = elev > 0
+            if tint != getattr(self, "tint", None):
+                self.tint = tint
+                ct = tuple(min(255, int(c * 1.15) + 12) for c in tint)   # clouds catch a bit more light
+                for cl in self.clouds:
+                    cl.lit = cl.sprite.copy()
+                    if tint != (255, 255, 255):
+                        cl.lit.fill(ct, special_flags=pygame.BLEND_RGB_MULT)
+        tint, night = self.tint, self.night
+
+        if self.sun_up:
+            for cl in self.clouds:
+                view.blit(cl.shadow, (int(cl.x + 70 - ix), int(cl.y + 150 - iy)))
+
+        # (blitting a solid surface is ~150x faster than Surface.fill with a blend flag)
+        if tint != (255, 255, 255):
+            view.blit(self.solid(view.get_size(), tint), (0, 0), special_flags=pygame.BLEND_RGB_MULT)
+        if night > 0.02:
+            vr = pygame.Rect(ix, iy, view.get_width(), view.get_height()).clip(
+                pygame.Rect((0, 0), self.city.surface.get_size()))
+            glow = self.city.lights.subsurface(vr)
+            if night < 0.98:
+                k = int(255 * night)
+                glow = glow.copy()
+                glow.blit(self.solid(glow.get_size(), (k, k, k)), (0, 0), special_flags=pygame.BLEND_RGB_MULT)
+            view.blit(glow, (0, 0), special_flags=pygame.BLEND_RGB_ADD)
+        if night > 0.3:
+            head, tail = (255, 250, 214), (230, 30, 26)
+            beam = (150, 140, 96)
+            for sx, sy, dx, dy, lim in lamps:
+                ux, uy = dx - dy, (dx + dy) / 2
+                l = math.hypot(ux, uy) or 1
+                ux, uy = ux / l, uy / l
+                self.put(view, int(sx + ux * 2.4), int(sy + uy * 2.4), head, lim)
+                self.put(view, int(sx + ux * 4.2), int(sy + uy * 4.2), beam, lim)
+                self.put(view, int(sx - ux * 2.4), int(sy - uy * 2.4), tail, lim)
+            for tr in self.trains:          # train headlight
+                if len(tr.trail) > 3:
+                    (ax, ay), (bx, by) = tr.trail[-1], tr.trail[-3]
+                    ux, uy = ax - bx, ay - by
+                    l = math.hypot(ux, uy) or 1
+                    self.put(view, int(ax + ux / l * 2), int(ay + uy / l * 2) - 1, head, tr.depth_limit())
+            for b in self.boats:            # mast / cabin light
+                gx, gy = b.gpos()[:2]
+                if self.city.is_water(int(gx), int(gy)):
+                    sx, sy = p(gx, gy, WATER_Z)
+                    self.put(view, int(sx), int(sy) - 3, (255, 236, 170), int(gx) + int(gy))
+
+        for cl in self.clouds:      # clouds last: above the lights, pre-tinted
+            view.blit(cl.lit, (int(cl.x - ix), int(cl.y - iy)))
 
         pygame.transform.scale(view, (view.get_width() * s, view.get_height() * s),
                                self.buf.subsurface((0, 0, view.get_width() * s, view.get_height() * s)))
@@ -2247,6 +2407,9 @@ def main():
         which = args[i + 2] if len(args) > i + 2 and not args[i + 2].startswith("--") else None
         pygame.init()
         screen = pygame.display.set_mode((1920, 1080), pygame.HIDDEN)
+        for a in args:
+            if a.startswith("--sun="):
+                Saver.sun_override = float(a[6:])
         sv = Saver(screen, 2, 1e9, 14)
         if which:
             match = [p for p in sv.paths if which.lower() in os.path.basename(p).lower()]

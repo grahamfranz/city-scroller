@@ -6,6 +6,10 @@ A screensaver that slowly pans across isometric pixel-art renderings of real cit
 The maps come from OpenStreetMap: roads, rail, water, parks, and every building,
 with real heights where OSM has them.
 
+Each city is lit for its real time of day: the sun's position is worked out from the
+city's latitude/longitude and the current date and time, so you get daylight, a golden
+dusk, or night with lit windows, street lamps and car headlights.
+
 ## Files
 - `fetch_cities.py`: downloads OSM data (Overpass API) for each city in `cities.txt` and
   bakes it into a 128x128 tile grid (20 m per tile, about 2.5 km square).
@@ -24,6 +28,7 @@ Needs Python 3 with pygame, numpy and Pillow.
 ./cityscroller.py                          # windowed preview (N / Space = next city, Esc = quit)
 ./cityscroller.py --fullscreen --scale=3   # chunkier pixels
 ./cityscroller.py --prerender              # pre-render all cities (avoids a ~1 s pause on first show)
+./cityscroller.py --snapshot out.png Amsterdam --sun=-12   # one frame to a PNG; --sun forces the sun angle
 ```
 Then pick "City Scroller" in xfce4-screensaver-preferences, or:
 ```
