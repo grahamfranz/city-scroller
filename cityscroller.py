@@ -37,7 +37,7 @@ import pygame  # noqa: E402
 
 DATA_DIR = os.path.expanduser("~/.local/share/city-scroller/cities")
 CACHE_DIR = os.path.expanduser("~/.cache/city-scroller")
-RENDER_VERSION = 13
+RENDER_VERSION = 14
 
 TW, TH = 32, 16          # tile diamond size in base pixels
 HW, HH = TW // 2, TH // 2
@@ -158,6 +158,14 @@ def clip_box(pts, bx0, by0, bx1, by1):
     if len(cur) > 1:
         out.append(cur)
     return [[tuple(q) for q in c] for c in out]
+
+
+def seg_dist(x, y, a, b):
+    ax, ay = a
+    dx, dy = b[0] - ax, b[1] - ay
+    L2 = dx * dx + dy * dy
+    t = 0 if L2 < 1e-12 else max(0.0, min(1.0, ((x - ax) * dx + (y - ay) * dy) / L2))
+    return math.hypot(x - ax - dx * t, y - ay - dy * t)
 
 
 def junctions(road_lines):
@@ -380,16 +388,46 @@ class CityRenderer:
                 self.dashes(s, pts, 0, 1, 1, yellow, trim)
                 for off in (-0.22, 0.22):
                     self.dashes(s, pts, off, 0.2, 0.5, white, trim)
-        # zebra crossings at junctions
+        # clear markings out of junction boxes (centre lines shouldn't cross them)
+        for (jx, jy), (deg, wmax, rcmax) in self.junctions.items():
+            self.disc(s, jx, jy, wmax * 0.98, ASPHALT_HW if rcmax == 3 else ASPHALT)
+        # zebra crossings only at simple, isolated street junctions (not
+        # dual-carriageway tangles, not on bridges)
+        jl = list(self.junctions)
+        jgrid = {}
+        for q in jl:
+            jgrid.setdefault((int(q[0]), int(q[1])), []).append(q)
+
+        def crowded(q):
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for o in jgrid.get((int(q[0]) + dx, int(q[1]) + dy), ()):
+                        if o != q and (o[0] - q[0]) ** 2 + (o[1] - q[1]) ** 2 < 1.1 ** 2:
+                            return True
+            return False
+
+        def on_road(x, y, mine):
+            for a, b, w, _rc in self.seg_index.get((int(x), int(y)), ()):
+                if (a, b) in mine:
+                    continue
+                if seg_dist(x, y, a, b) < w + 0.05:
+                    return True
+            return False
         at = {}
         for rc, pts in roads:
             for i, q in enumerate(pts):
                 if tuple(q) in self.junctions:
                     at.setdefault(tuple(q), []).append((rc, pts, i))
         for (jx, jy), (deg, wmax, rcmax) in self.junctions.items():
-            if rcmax >= 3 or deg < 3:
+            if rcmax >= 3 or deg < 3 or crowded((jx, jy)) or self.is_bridge(int(jx), int(jy)):
                 continue
-            for rc, pts, i in at.get((jx, jy), ()):
+            arms = at.get((jx, jy), ())
+            mine = set()
+            for rc, pts, i in arms:
+                for k in (i - 1, i + 1):
+                    if 0 <= k < len(pts):
+                        mine.add((tuple(pts[min(i, k)]), tuple(pts[max(i, k)])))
+            for rc, pts, i in arms:
                 if True:
                     for k in (i - 1, i + 1):
                         if not 0 <= k < len(pts):
@@ -402,6 +440,11 @@ class CityRenderer:
                         nx, ny = -uy, ux
                         w = ROAD_W[rc]
                         b0 = wmax + 0.08
+                        cxm, cym = jx + ux * (b0 + 0.06), jy + uy * (b0 + 0.06)
+                        if on_road(cxm + nx * w, cym + ny * w, mine) or \
+                                on_road(cxm - nx * w, cym - ny * w, mine) or \
+                                self.is_bridge(int(cxm), int(cym)):
+                            continue
                         o = -w + 0.05
                         while o < w - 0.02:
                             a = (jx + ux * b0 + nx * o, jy + uy * b0 + ny * o)
@@ -675,12 +718,24 @@ class CityRenderer:
             else:
                 self.dashes(s, pc, 0, 0.2, 0.45, (220, 220, 210), 0, z)
         rail_c = (214, 214, 208)
-        for rc, pc in roads:
-            for off in (-(ROAD_W[rc] + 0.12), ROAD_W[rc] + 0.12):
-                self.dashes(s, pc, off, 1, 1, rail_c, 0, z + 2)
-        for pc in rails:
-            for off in (-0.22, 0.22):
-                self.dashes(s, pc, off, 1, 1, rail_c, 0, z + 2)
+        decks = [(pc[0], pc[-1], ROAD_W[rc] + 0.14) for rc, pc in roads] + \
+                [(pc[0], pc[-1], 0.24) for pc in rails]
+        for j, (a, b, hw) in enumerate(decks):
+            dx, dy = b[0] - a[0], b[1] - a[1]
+            L = math.hypot(dx, dy)
+            if L < 1e-6:
+                continue
+            ux, uy = dx / L, dy / L
+            for off in (-(hw - 0.02), hw - 0.02):
+                n = max(1, int(L / 0.05))
+                for i in range(n + 1):
+                    x = a[0] + ux * L * i / n - uy * off
+                    y = a[1] + uy * L * i / n + ux * off
+                    if any(k != j and seg_dist(x, y, c, d) < w2 - 0.03
+                           for k, (c, d, w2) in enumerate(decks)):
+                        continue
+                    sx, sy = p(x, y, z + 2)
+                    s.fill(rail_c, (int(sx), int(sy), 1, 2))
 
     def bridge_tile(self, s, x, y):
         """Raised deck over water; called in the object pass."""
@@ -1704,10 +1759,42 @@ class Boat:
             self.speed = 0.6
         else:
             self.kind = rng.choices(list(BOAT_SPEED), weights=(35, 20, 15, 15, 15))[0]
-            x, y = rng.choice(city.open_water)
-            self.gx, self.gy = x + 0.5, y + 0.5
-            self.heading = rng.uniform(0, 2 * math.pi)
             self.speed = BOAT_SPEED[self.kind] * rng.uniform(0.8, 1.2)
+            for _ in range(200):          # find a spot where the whole hull fits
+                x, y = rng.choice(city.open_water)
+                self.gx, self.gy = x + 0.5, y + 0.5
+                self.heading = rng.uniform(0, 2 * math.pi)
+                if self.fits(self.gx, self.gy, self.heading):
+                    break
+            else:
+                self.kind = "speed"
+        self.others = ()
+
+    def fits(self, gx, gy, heading, margin=0.45):
+        """True if the hull (plus a margin) lies entirely over open water."""
+        L, B = BOAT_SHAPE[self.kind][:2]
+        ux, uy = math.cos(heading), math.sin(heading)
+        hl, hb = L / 2 + margin, B / 2 + margin
+        n = max(2, int(hl * 4))
+        for i in range(-n, n + 1):
+            u = hl * i / n
+            for v in (-hb, 0, hb):
+                if not self.city.is_water(int(gx + ux * u - uy * v), int(gy + uy * u + ux * v)):
+                    return False
+        return True
+
+    def blocked(self, nx, ny):
+        """Another boat is close ahead and we would get closer to it."""
+        L = BOAT_SHAPE[self.kind][0]
+        for o in self.others:
+            if o is self:
+                continue
+            ox, oy = o.gpos()[:2]
+            r = (L + BOAT_SHAPE[o.kind][0]) * 0.55 + 0.3
+            d_new = (nx - ox) ** 2 + (ny - oy) ** 2
+            if d_new < r * r and d_new < (self.gx - ox) ** 2 + (self.gy - oy) ** 2:
+                return True
+        return False
 
     def update(self, dt):
         if self.route:
@@ -1736,14 +1823,14 @@ class Boat:
         else:
             nx = self.gx + math.cos(self.heading) * self.speed * dt
             ny = self.gy + math.sin(self.heading) * self.speed * dt
-            half = BOAT_SHAPE[self.kind][0] / 2 + 0.8
-            hx, hy = math.cos(self.heading), math.sin(self.heading)
-            ok = all(self.city.is_water(int(nx + hx * k + dx), int(ny + hy * k + dy))
-                     for k in (-half, 0, half) for dx in (-0.8, 0, 0.8) for dy in (-0.8, 0, 0.8))
-            if ok:
+            if self.fits(nx, ny, self.heading) and not self.blocked(nx, ny):
                 self.gx, self.gy = nx, ny
-            else:
-                self.heading += self.rng.uniform(1.5, 3.5)
+            else:   # turn in place, but only to a heading where the hull still fits
+                for _ in range(12):
+                    h = self.heading + self.rng.uniform(0.6, 5.7)
+                    if self.fits(self.gx, self.gy, h):
+                        self.heading = h
+                        break
 
     def gpos(self):
         if self.route:
@@ -1879,13 +1966,16 @@ class Saver:
             self.trains = [Train(c, rng) for _ in range(min(6, len(c.rails) // 40))]
         else:
             self.trains = []
-        self.boats = [Boat(c, rng, r) for r in c.ferries if len(r) > 1][:12]
+        self.boats = [Boat(c, rng, r) for r in c.ferries if len(r) > 1][:5]
         if c.open_water:
-            self.boats += [Boat(c, rng) for _ in range(min(30, max(3, len(c.open_water) // 100)))]
+            self.boats += [Boat(c, rng) for _ in range(min(12, max(2, len(c.open_water) // 300)))]
         if len(c.canal_water) > 30:
-            self.boats += [CanalBoat(c, rng) for _ in range(min(25, len(c.canal_water) // 25))]
+            self.boats += [CanalBoat(c, rng) for _ in range(min(10, len(c.canal_water) // 70))]
         W, H = c.surface.get_size()
         self.clouds = [Cloud(rng, W, H) for _ in range(16)]
+        free = [b for b in self.boats if isinstance(b, Boat)]
+        for b in free:
+            b.others = free
         self.started = time.monotonic()
         self.cam = self.rand_point()
         self.target = self.rand_point(far_from=self.cam)
@@ -2057,7 +2147,10 @@ class Saver:
         # boats
         for b in self.boats:
             gx, gy, hx, hy = b.gpos()
-            if not self.city.is_water(int(gx), int(gy)):
+            if b.route:
+                if not b.fits(gx, gy, math.atan2(hy, hx), margin=0.05):
+                    continue          # at the terminal: hull would overlap the quay
+            elif not self.city.is_water(int(gx), int(gy)):
                 continue
             sx, sy = p(gx, gy, WATER_Z)
             if not self.visible(sx, sy):

@@ -1,5 +1,7 @@
 # City Scroller
 
+![Amsterdam in City Scroller](docs/screenshot.png)
+
 A screensaver that slowly pans across isometric pixel-art renderings of real cities.
 The maps come from OpenStreetMap: roads, rail, water, parks, and every building,
 with real heights where OSM has them.
