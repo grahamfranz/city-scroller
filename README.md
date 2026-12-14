@@ -11,9 +11,12 @@ with real heights where OSM has them.
   bakes it into a 128x128 tile grid (20 m per tile, about 2.5 km square).
   Data goes to `~/.local/share/city-scroller/cities/`, raw OSM to `~/.cache/city-scroller/osm/`.
 - `cityscroller.py`: the renderer and screensaver. Rendered maps are cached as PNGs in `~/.cache/city-scroller/`.
-- `~/.local/share/applications/screensavers/city-scroller.desktop`: registers it with xfce4-screensaver.
+- `install-system.sh`: registers it with xfce4-screensaver (run with sudo). xfce4-screensaver only
+  launches programs in `/usr/libexec/xscreensaver/`, so this symlinks the script there and adds
+  `/usr/local/share/applications/screensavers/city-scroller.desktop`.
 
 ## Usage
+Needs Python 3 with pygame, numpy and Pillow.
 ```
 ./fetch_cities.py                          # fetch cities in cities.txt that aren't downloaded yet
 ./fetch_cities.py "Portland" 45.5190 -122.6780   # add one city by name + centre lat/lon
@@ -22,10 +25,9 @@ with real heights where OSM has them.
 ./cityscroller.py --fullscreen --scale=3   # chunkier pixels
 ./cityscroller.py --prerender              # pre-render all cities (avoids a ~1 s pause on first show)
 ```
-Switch screensavers in xfce4-screensaver-preferences, or:
+Then pick "City Scroller" in xfce4-screensaver-preferences, or:
 ```
 xfconf-query -c xfce4-screensaver -p /saver/themes/list -t string -s screensavers-city-scroller -a
-xfconf-query -c xfce4-screensaver -p /saver/themes/list -t string -s screensavers-xscreensaver-mapscroller -a   # back to Map Scroller
 ```
 
 Map data © OpenStreetMap contributors (ODbL).
