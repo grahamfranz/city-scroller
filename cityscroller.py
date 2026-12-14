@@ -10,7 +10,8 @@ xscreensaver hack (draws into $XSCREENSAVER_WINDOW).
     cityscroller.py --prerender     render & cache every city image, then exit
     cityscroller.py --snapshot OUT.png [CITY] [--full] [--sun=DEG]   render one view to a PNG
                     (--sun forces the sun elevation, e.g. --sun=-12 for night;
-                     --season=spring|summer|autumn|winter|snow forces the season)
+                     --season=spring|summer|autumn|winter|snow forces the season;
+                     --weather=rain|snow|clear forces the weather)
 """
 import glob
 import json
@@ -1647,6 +1648,8 @@ class City:
             vents = []
         self.vents = []
         for gx, gy, z, lim in vents:
+            if (int(gx * 37) + int(gy * 53)) % 10 >= 2:      # keep ~20% (about 1 building in 12)
+                continue
             sx, sy = self.proj(gx, gy, z)
             sx, sy = int(sx), int(sy)
             # skip vents hidden behind something nearer
@@ -2257,6 +2260,7 @@ def draw_panel(screen, font, lines, scale):
 class Saver:
     sun_override = None     # degrees; set by --sun= for testing
     season_override = None  # set by --season= for testing
+    weather_override = None  # set by --weather=rain|snow|clear for testing
 
     def __init__(self, screen, scale, city_secs, speed):
         self.screen = screen
@@ -2303,6 +2307,10 @@ class Saver:
         W, H = c.surface.get_size()
         self.clouds = [Cloud(rng, W, H) for _ in range(16)]
         self.flocks = [Flock(self, rng) for _ in range(3)]
+        self.weather = self.pick_weather(rng)
+        # precipitation particles in view space: (x, y phase, speed factor)
+        self.drops = [(rng.uniform(-60, self.vw + 20), rng.uniform(0, 1), rng.uniform(0.75, 1.25))
+                      for _ in range(450 if self.weather == "rain" else 1000)]
         free = [b for b in self.boats if isinstance(b, Boat)]
         for b in free:
             b.others = free
@@ -2350,6 +2358,43 @@ class Saver:
             self.cam = (self.cam[0] + dx / d * step, self.cam[1] + dy / d * step)
         for m in self.cars + self.trains + self.boats + self.clouds + self.flocks:
             m.update(dt)
+
+    def pick_weather(self, rng):
+        """Usually clear; now and then rain, or snowfall in cold winters."""
+        if self.weather_override:
+            return None if self.weather_override == "clear" else self.weather_override
+        if rng.random() > 0.3:
+            return None
+        season = self.city.season
+        if season == "snow":
+            return "snow" if rng.random() < 0.85 else "rain"
+        if season == "winter" and abs(self.city.data["lat"]) > 38 and rng.random() < 0.2:
+            return "snow"
+        return "rain"
+
+    def draw_weather(self, view, now):
+        vw, vh = view.get_size()
+        night = self.night
+        if self.weather == "rain":
+            col = (150, 166, 190) if night > 0.5 else (196, 206, 222)
+            span = vh + 40
+            for x0, ph, k in self.drops:
+                y = (ph * span + now * 330 * k) % span - 20
+                x = x0 + y * 0.25
+                pygame.draw.line(view, col, (int(x), int(y)), (int(x + 1.5), int(y + 6)))
+        else:
+            bright = (226, 232, 244) if night > 0.5 else (250, 252, 255)
+            dim = (170, 180, 200) if night > 0.5 else (196, 202, 214)
+            span = vh + 20
+            for x0, ph, k in self.drops:
+                y = (ph * span + now * 26 * k) % span - 10
+                x = x0 + math.sin(now * 0.9 * k + ph * 20) * 6 + y * 0.12
+                if k > 1.0:          # nearer flakes: bigger, brighter, with a soft grey edge
+                    view.fill(dim, (int(x) - 1, int(y), 4, 2))
+                    view.fill(dim, (int(x), int(y) - 1, 2, 4))
+                    view.fill(bright, (int(x), int(y), 2, 2))
+                else:
+                    view.set_at((int(x), int(y)), dim)
 
     def solid(self, size, col, slot=0):
         """Cached solid-colour surface (for fast multiply/add blits)."""
@@ -2569,18 +2614,22 @@ class Saver:
             # seasonal light: pale, cool, hazy winter days; golden autumn; fresh spring
             mult, haze = SEASON_LIGHT.get(self.city.season, ((255, 255, 255), (0, 0, 0)))
             tint = tuple(a * b // 255 for a, b in zip(tint, mult))
+            if self.weather:       # overcast: flatter, greyer light
+                tint = tuple(a * b // 255 for a, b in zip(tint, (196, 202, 214)))
             day = 1 - self.night
             self.haze = tuple(int(h * day) for h in haze)
             if tint != getattr(self, "tint", None):
                 self.tint = tint
                 ct = tuple(min(255, int(c * 1.15) + 12) for c in tint)   # clouds catch a bit more light
+                if self.weather:
+                    ct = tuple(int(c * 0.78) for c in ct)                # rain clouds: darker grey
                 for cl in self.clouds:
                     cl.lit = cl.sprite.copy()
                     if tint != (255, 255, 255):
                         cl.lit.fill(ct, special_flags=pygame.BLEND_RGB_MULT)
         tint, night = self.tint, self.night
 
-        if self.sun_up:
+        if self.sun_up and not self.weather:
             for cl in self.clouds:
                 view.blit(cl.shadow, (int(cl.x + 70 - ix), int(cl.y + 150 - iy)))
 
@@ -2620,11 +2669,13 @@ class Saver:
                     sx, sy = p(gx, gy, WATER_Z)
                     self.put(view, int(sx), int(sy) - 3, (255, 236, 170), int(gx) + int(gy))
 
-        if self.sun_up:             # birds fly by day, under the clouds
+        if self.sun_up and self.weather != "rain":   # birds fly by day, under the clouds
             for fl in self.flocks:
                 fl.draw(view, now, tint)
         for cl in self.clouds:      # clouds last: above the lights, pre-tinted
             view.blit(cl.lit, (int(cl.x - ix), int(cl.y - iy)))
+        if self.weather:
+            self.draw_weather(view, now)
 
         pygame.transform.scale(view, (view.get_width() * s, view.get_height() * s),
                                self.buf.subsurface((0, 0, view.get_width() * s, view.get_height() * s)))
@@ -2672,6 +2723,8 @@ def main():
                 Saver.sun_override = float(a[6:])
             if a.startswith("--season="):
                 Saver.season_override = a[9:]
+            if a.startswith("--weather="):
+                Saver.weather_override = a[10:]
         sv = Saver(screen, 2, 1e9, 14)
         if which:
             match = [p for p in sv.paths if which.lower() in os.path.basename(p).lower()]
