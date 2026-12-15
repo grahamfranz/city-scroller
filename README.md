@@ -18,6 +18,15 @@ district keeps its character (Copacabana's towers, Venice's low palazzi) anywher
 Roads that cross over other roads or railways rise on overpasses, with ramps either side.
 Farmland gets crop rows that change with the season; large areas the map leaves blank
 become fields too where there is mapped farmland nearby, or rough meadow elsewhere.
+Orchards, vineyards and rice are drawn as such where tagged (rice is also assumed for
+unlabelled farmland in wet, warm monsoon Asia). Five years of climate records decide
+which places are desert or parched, and the ground turns white when there is really snow
+lying there now (or, offline, when the month is normally freezing).
+
+Private places: list them in `~/.config/city-scroller/cities.txt` (same format as
+`cities.txt`) and run `./fetch_cities.py`. That file and the map data stay outside the repo.
+Coordinates do go to OpenStreetMap's Overpass server (exact) and to Open-Meteo (rounded to
+about 1 km for weather, 10 km for climate).
 Tracks that are only covered (by a road, deck or station) stay at ground level and run
 straight through underneath.
 
@@ -67,6 +76,7 @@ Needs Python 3 with pygame, numpy and Pillow.
 ./fetch_cities.py "Portland" 45.5190 -122.6780   # add one city by name + centre lat/lon
 ./fetch_cities.py --rebake                 # re-process cached OSM data after changing fetch_cities.py
 ./fetch_cities.py --add-rail-tunnels       # add railway tunnels to raw data fetched by older versions
+./fetch_cities.py --add-climate            # add climate records to cities fetched by older versions, then --rebake
 ./fetch_cities.py --check                  # per-city sanity numbers (buildings, coverage, tunnels...)
 ./cityscroller.py                          # windowed preview (N / Space = next city, Esc = quit)
 ./cityscroller.py --fullscreen --scale=3   # chunkier pixels

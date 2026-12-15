@@ -9,6 +9,7 @@ Usage:
     fetch_cities.py --force         # refetch everything
     fetch_cities.py --rebake        # re-bake from cached raw OSM data (no network)
     fetch_cities.py --add-rail-tunnels   # add railway tunnels to older raw caches
+    fetch_cities.py --add-climate   # add climate records to cities fetched by older versions
     fetch_cities.py --check         # show per-city sanity metrics (bakes warn on big swings)
     fetch_cities.py "Name" lat lon  # fetch a single extra city
 """
@@ -28,6 +29,7 @@ from PIL import Image, ImageDraw
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.expanduser("~/.local/share/city-scroller/cities")
+PRIVATE_LIST = os.path.expanduser("~/.config/city-scroller/cities.txt")
 RAW_DIR = os.path.expanduser("~/.cache/city-scroller/osm")
 OVERPASS = "https://overpass-api.de/api/interpreter"
 UA = "city-scroller-screensaver/1.0"
@@ -41,6 +43,9 @@ SS = 4              # supersampling for rasterising areas
 (GRASS, WATER, PARK, FOREST, ROAD, _UNUSED, RAIL, RES, COM, IND, CIVIC,
  LU_RES, LU_COM, LU_IND, BEACH, PLAZA, PARKING, PITCH, POOL, PIER, CEMETERY,
  CONSTRUCTION, FARM) = range(23)
+
+# kinds of field (aux of a FARM tile = kind * 256 + parcel number)
+ROWS, RICE, ORCHARD, VINES, CROP_UNKNOWN = range(5)
 
 # aux values
 SPORT = {"soccer": 1, "american_football": 1, "rugby_union": 1, "rugby_league": 1,
@@ -291,7 +296,54 @@ def poly_area(rings):
 
 
 # ------------------------------------------------------------------- bake ---
-def bake(osm, bbox, lat):
+def fetch_climate(lat, lon):
+    """Monthly mean temperature (C) and rainfall (mm) over five years from Open-Meteo's
+    archive.  Only coordinates rounded to ~10 km are sent.  None if unavailable."""
+    y = time.gmtime().tm_year - 1
+    url = ("https://archive-api.open-meteo.com/v1/archive?latitude=%.1f&longitude=%.1f"
+           "&start_date=%d-01-01&end_date=%d-12-31&daily=temperature_2m_mean,precipitation_sum&timezone=UTC"
+           % (lat, lon, y - 4, y))
+    for attempt in range(3):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": UA})
+            with urllib.request.urlopen(req, timeout=60) as r:
+                day = json.load(r)["daily"]
+            break
+        except Exception as ex:
+            print(f"    climate: error ({ex})", flush=True)
+            time.sleep(10 * (attempt + 1))
+    else:
+        return None
+    t, p = [[] for _ in range(12)], [0.0] * 12
+    for d_, a, b in zip(day["time"], day["temperature_2m_mean"], day["precipitation_sum"]):
+        m = int(d_[5:7]) - 1
+        if a is not None:
+            t[m].append(a)
+        p[m] += b or 0
+    if not all(t):
+        return None
+    return {"t": [round(sum(v) / len(v), 1) for v in t], "p": [round(v / 5) for v in p]}
+
+
+def dryness(climate, lat):
+    """0 = green, 1 = semi-arid (parched grass), 2 = desert: Koppen's B-climate rule
+    (desert from 60% of the limit rather than half: gridded rainfall runs a bit wet)."""
+    if not climate:
+        return 0
+    t, p = climate["t"], climate["p"]
+    total = sum(p) or 1
+    warm = sum(p[m] for m in ((3, 4, 5, 6, 7, 8) if lat >= 0 else (9, 10, 11, 0, 1, 2))) / total
+    limit = 20 * sum(t) / 12 + (280 if warm >= 0.7 else 140 if warm >= 0.3 else 0)
+    return 2 if total < limit * 0.6 else 1 if total < limit else 0
+
+
+def rice_country(climate, lat, lon):
+    """Wet, warm monsoon Asia: unlabelled farmland is most likely paddy."""
+    return bool(climate) and 68 < lon < 146 and -11 < lat < 41 and \
+        sum(climate["p"]) >= 900 and max(climate["t"]) >= 22
+
+
+def bake(osm, bbox, lat, climate=None):
     s, w, n, e = bbox
     size = GRID * SS
 
@@ -383,8 +435,11 @@ def bake(osm, bbox, lat):
                 lu in ("grass", "recreation_ground", "meadow", "village_green", "allotments") or \
                 nat == "grassland":
             return 2, PARK, 0
-        if lu in ("farmland", "orchard", "vineyard"):
-            return 1, FARM, 0
+        if lu in ("farmland", "orchard", "vineyard", "paddy"):
+            crop = tags.get("crop", "")
+            return 1, FARM, (RICE if lu == "paddy" or "rice" in crop else
+                             VINES if lu == "vineyard" or "grape" in crop else
+                             ORCHARD if lu == "orchard" else 0 if crop else CROP_UNKNOWN)
         if lu == "residential":
             return 1, LU_RES, 0
         if lu in ("commercial", "retail"):
@@ -520,7 +575,7 @@ def bake(osm, bbox, lat):
     bid_b = blocks(bid)
 
     grid = np.zeros((GRID, GRID), np.uint8)
-    aux = np.zeros((GRID, GRID), np.uint8)
+    aux = np.zeros((GRID, GRID), np.uint16)
     bids = np.zeros((GRID, GRID), np.int32)
     cover = np.zeros((GRID, GRID), np.float32)     # building share of each tile
     for y in range(GRID):
@@ -530,7 +585,7 @@ def bake(osm, bbox, lat):
             if c[WATER] >= 8:
                 base = WATER
             t = base
-            if base == PITCH:
+            if base in (PITCH, FARM):
                 aux[y, x] = np.bincount(aux_b[y, x]).argmax()
             bc = np.bincount(bld_b[y, x], minlength=6)
             cover[y, x] = bc[1:].sum() / (SS * SS)
@@ -695,7 +750,9 @@ def bake(osm, bbox, lat):
     objects = []
     # big stretches of land the map says nothing about: fields where there is
     # mapped farmland about, otherwise rough meadow with clumps of trees
-    rural = any(tags.get("landuse") in ("farmland", "farmyard") for tags, _r, _h, _g in ways)
+    dry = dryness(climate, lat)
+    guess = RICE if rice_country(climate, lat, (w + e) / 2) else ROWS
+    rural = dry < 2 and any(tags.get("landuse") in ("farmland", "farmyard") for tags, _r, _h, _g in ways)
     blank = grid == GRASS
     core = blank.copy()
     for ay, ax in ((0, 1), (0, -1), (1, 0), (-1, 0)):
@@ -716,7 +773,8 @@ def bake(osm, bbox, lat):
         for x, y in sorted(body):
             if rural:
                 grid[y, x] = FARM
-            elif wild.random() < 0.03:
+                aux[y, x] = CROP_UNKNOWN
+            elif not dry and wild.random() < 0.03:
                 for _ in range(wild.randint(2, 6)):
                     gx, gy = x + wild.gauss(0.5, 0.7), y + wild.gauss(0.5, 0.7)
                     if 0 <= gx < GRID and 0 <= gy < GRID and grid[int(gy), int(gx)] == GRASS:
@@ -730,10 +788,15 @@ def bake(osm, bbox, lat):
             if grid[y, x] != FARM:
                 continue
             a = parcel(x, y)
-            aux[y, x] = a
+            kind = int(aux[y, x]) if aux[y, x] <= CROP_UNKNOWN else 0
+            kind = guess if kind == CROP_UNKNOWN else kind
+            aux[y, x] = kind * 256 + a
+            if kind == ORCHARD:
+                for k in (0.25, 0.75):
+                    objects.append(["tree", round(x + k, 2), y + 0.5, 0])
             for qx, qy in ((x + 1, y), (x, y + 1)):
                 if qx < GRID and qy < GRID and grid[qy, qx] == FARM and parcel(qx, qy) != a \
-                        and (a + parcel(qx, qy)) % 2 == 0:
+                        and kind == ROWS and not dry and (a + parcel(qx, qy)) % 2 == 0:
                     for k in (0.2, 0.7):
                         if wild.random() < 0.7:
                             gx, gy = (qx, y + k) if qx > x else (x + k, qy)
@@ -814,6 +877,7 @@ def bake(osm, bbox, lat):
             "buildings": blist, "objects": objects, "ferries": ferries,
             "roads": road_lines, "road_meta": road_meta, "rails": rail_lines,
             "road_layer": road_layer, "rail_layer": rail_layer,
+            "climate": dict(climate, dry=dry) if climate else None,
             "portals": portals, "covered": sorted(covered), "buffers": buffers,
             "water_hr": base64.b64encode(water_hr.tobytes()).decode(), "water_ss": SS}
 
@@ -919,9 +983,11 @@ def fetch_city(name, lat, lon, force=False):
         print(f"    giving up on {name}")
         return True
     print(f"    {len(osm.get('elements', []))} OSM elements; baking", flush=True)
+    climate = fetch_climate(lat, lon)
     with open(raw, "w") as f:
-        json.dump({"osm": osm, "bbox": bbox, "name": name, "lat": lat, "lon": lon}, f)
-    save(fn, name, lat, lon, bake(osm, bbox, lat))
+        json.dump({"osm": osm, "bbox": bbox, "name": name, "lat": lat, "lon": lon,
+                   "climate": climate, "rail_tunnels": True}, f)
+    save(fn, name, lat, lon, bake(osm, bbox, lat, climate))
     return True
 
 
@@ -961,6 +1027,22 @@ out geom qt;"""
         time.sleep(3)
 
 
+def add_climate():
+    """Fetch climate records for cities whose raw cache has none; then --rebake."""
+    for raw in sorted(os.listdir(RAW_DIR)):
+        path = os.path.join(RAW_DIR, raw)
+        with open(path) as f:
+            r = json.load(f)
+        if r.get("climate"):
+            continue
+        s, w, n, e = r["bbox"]
+        r["climate"] = fetch_climate((s + n) / 2, (w + e) / 2)
+        with open(path, "w") as f:
+            json.dump(r, f)
+        print(f"  {raw}: {'ok' if r['climate'] else 'no climate data'}", flush=True)
+        time.sleep(1)
+
+
 def rebake_all():
     """Re-run the baking step from cached raw OSM data (no network)."""
     for raw in sorted(os.listdir(RAW_DIR)):
@@ -972,18 +1054,22 @@ def rebake_all():
                 meta = json.load(f)
             r.update(name=meta["name"], lat=meta["lat"], lon=meta["lon"])
         print(f"  rebaking {r['name']}", flush=True)
-        save(fn, r["name"], r["lat"], r["lon"], bake(r["osm"], tuple(r["bbox"]), r["lat"]))
+        save(fn, r["name"], r["lat"], r["lon"], bake(r["osm"], tuple(r["bbox"]), r["lat"], r.get("climate")))
 
 
 def read_city_list():
+    """cities.txt, plus the private list in ~/.config (same format, not in the repo)."""
     out = []
-    with open(os.path.join(HERE, "cities.txt")) as f:
-        for line in f:
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            name, lat, lon = [p.strip() for p in line.rsplit(",", 2)]
-            out.append((name, float(lat), float(lon)))
+    for path in (os.path.join(HERE, "cities.txt"), PRIVATE_LIST):
+        if not os.path.exists(path):
+            continue
+        with open(path) as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                name, lat, lon = [p.strip() for p in line.rsplit(",", 2)]
+                out.append((name, float(lat), float(lon)))
     return out
 
 
@@ -995,6 +1081,8 @@ if __name__ == "__main__":
         check_report()
     elif "--add-rail-tunnels" in args:
         add_rail_tunnels()
+    elif "--add-climate" in args:
+        add_climate()
     elif "--rebake" in args:
         rebake_all()
     elif len(args) == 3:

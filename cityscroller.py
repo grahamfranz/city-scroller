@@ -40,7 +40,7 @@ import pygame  # noqa: E402
 
 DATA_DIR = os.path.expanduser("~/.local/share/city-scroller/cities")
 CACHE_DIR = os.path.expanduser("~/.cache/city-scroller")
-RENDER_VERSION = 32
+RENDER_VERSION = 33
 
 TW, TH = 32, 16          # tile diamond size in base pixels
 HW, HH = TW // 2, TH // 2
@@ -71,6 +71,9 @@ def mix(a, b, t):
 GRASS_C = [(86, 140, 62), (80, 132, 58), (92, 146, 66)]
 PARK_C = [(74, 150, 60), (68, 142, 56)]
 LURES_C = (96, 142, 70)
+DRY_C = {0: [(86, 140, 62)],       # untended ground in dry climates: parched grass, desert sand
+         1: [(162, 154, 96), (156, 148, 90), (168, 160, 102)],
+         2: [(206, 180, 132), (200, 174, 126), (211, 186, 139)]}
 LUCOM_C = (150, 150, 140)
 LUIND_C = (140, 124, 96)
 DIRT = (118, 88, 58)
@@ -419,6 +422,9 @@ class CityRenderer:
         self.rng = random.Random(self.name)
         self.data = data
         self.season = data.get("_season", "summer")
+        cl = data.get("climate") or {}
+        self.hot = abs(data.get("lat", 45)) < 31 or bool(cl) and min(cl["t"]) >= 15
+        self.dry = cl.get("dry", 0) if self.season != "snow" else 0     # 1 parched, 2 desert
         self.emitters = []          # (gx, gy, z px, depth limit) of roof vents / chimneys
         self.surf = []              # (gx, gy, nx, ny) beach shoreline points facing open water
         self.road_lines = []
@@ -589,7 +595,9 @@ class CityRenderer:
                 t = self.tile(x + dx, y + dy)
                 if t is None or t in (ROAD, RAIL):
                     continue
-                if t in (PARK, FOREST, GRASS, LU_RES, CEMETERY, PITCH, FARM):
+                if self.dry and t in (GRASS, LU_RES):
+                    k = "dry"
+                elif t in (PARK, FOREST, GRASS, LU_RES, CEMETERY, PITCH, FARM):
                     k = "green"
                 elif t == LU_IND or t == IND or t == CONSTRUCTION:
                     k = "ind"
@@ -597,7 +605,7 @@ class CityRenderer:
                     k = "paved"
                 votes[k] = votes.get(k, 0) + 1
         k = max(votes, key=votes.get) if votes else "paved"
-        return {"green": self.sc(GRASS_C[0]), "ind": LUIND_C, "paved": (166, 164, 156)}[k]
+        return {"green": self.sc(GRASS_C[0]), "dry": DRY_C[self.dry][0], "ind": LUIND_C, "paved": (166, 164, 156)}[k]
 
     def disc(self, s, gx, gy, r, color, z=0):
         p = self.p
@@ -1131,9 +1139,52 @@ class CityRenderer:
               "snow": (((224, 230, 238), (164, 146, 116)), ((230, 235, 242), (196, 196, 198)),
                        ((208, 206, 202), (142, 120, 90)))}
 
+    PADDY = {"summer": ((104, 168, 70), (128, 190, 84)), "spring": ((122, 148, 150), (112, 158, 96)),
+             "autumn": ((206, 178, 84), (184, 152, 64)), "winter": ((150, 130, 96), (126, 106, 76)),
+             "snow": ((226, 231, 238), (186, 178, 162))}
+
+    def paddy(self, s, x, y, a):
+        """Rice: small level plots between low banks; flooded in spring."""
+        base, row = self.PADDY.get(self.season, self.PADDY["summer"])
+        f = 0.94 + 0.12 * random.Random((x // 3) * 131 + (y // 2) * 17).random()
+        base = tuple(min(255, int(c * f)) for c in base)
+        self.diamond(s, x, y, 0, base)
+        for i in range(3):
+            k = (i + 0.5) / 3
+            pygame.draw.line(s, row, self.p(x, y + k), self.p(x + 1, y + k))
+        bank = self.sc((96, 124, 60))
+        if x % 3 == 0:
+            pygame.draw.line(s, bank, self.p(x, y), self.p(x, y + 1), 2)
+        if y % 2 == 0:
+            pygame.draw.line(s, bank, self.p(x, y), self.p(x + 1, y), 2)
+        return base
+
+    def grove(self, s, x, y, a, vines):
+        """Orchard floor (the trees are objects), or rows of vines on bare soil."""
+        if not vines:
+            c = self.sc((104, 150, 66))
+            self.diamond(s, x, y, 0, c)
+            return c
+        soil = {"snow": (226, 231, 238)}.get(self.season, (172, 146, 106))
+        leaf = {"autumn": (176, 92, 44), "winter": (104, 80, 56), "snow": (104, 84, 64)}.get(
+            self.season, (74, 122, 46))
+        self.diamond(s, x, y, 0, soil)
+        across = random.Random(a * 7919).random() < 0.5
+        for i in range(3):
+            k = (i + 0.5) / 3
+            p0, p1 = ((x, y + k), (x + 1, y + k)) if across else ((x + k, y), (x + k, y + 1))
+            a_, b_ = self.p(*p0), self.p(*p1)
+            pygame.draw.line(s, shade(leaf, 0.7), a_, b_)
+            pygame.draw.line(s, leaf, (a_[0], a_[1] - 1), (b_[0], b_[1] - 1))
+        return soil
+
     def field(self, s, x, y):
         """Farm field: crop rows (stubble in winter), one look per parcel."""
-        a = self.aux[y][x]
+        kind, a = divmod(self.aux[y][x], 256)
+        if kind == 1:
+            return self.paddy(s, x, y, a)
+        if kind in (2, 3):
+            return self.grove(s, x, y, a, kind == 3)
         looks = self.FIELDS.get(self.season, self.FIELDS["summer"])
         pr = random.Random(a * 7919)
         look = pr.randrange(len(looks))
@@ -1146,9 +1197,9 @@ class CityRenderer:
             pygame.draw.line(s, row, self.p(*p0), self.p(*p1))
         # an unploughed strip where parcels meet
         for dx, dy, q0, q1 in ((-1, 0, (x, y), (x, y + 1)), (0, -1, (x, y), (x + 1, y))):
-            if self.tile(x + dx, y + dy) == FARM and self.auxv(x + dx, y + dy) != a:
+            if self.tile(x + dx, y + dy) == FARM and self.auxv(x + dx, y + dy) % 256 != a:
                 pygame.draw.line(s, self.sc((104, 128, 62)), self.p(*q0), self.p(*q1), 2)
-        if look == 2 and self.season in ("summer", "autumn") and random.Random(x * 1009 + y).random() < 0.13:
+        if look == 2 and self.season in ("summer", "autumn") and not self.hot and random.Random(x * 1009 + y).random() < 0.13:
             bx, by = self.p(x + 0.5, y + 0.5)                # a round hay bale
             bx, by = int(bx), int(by)
             pygame.draw.ellipse(s, shade(base, 0.7), (bx - 2, by, 7, 3))
@@ -1178,6 +1229,9 @@ class CityRenderer:
             c = self.street_base(x, y)
         if t == FARM:
             c = self.field(s, x, y)
+        bare = self.dry and t in (GRASS, LU_RES, RES)
+        if bare:
+            c = rng.choice(DRY_C[self.dry])
         c = c or {PARK: rng.choice(PARK_C), FOREST: rng.choice(PARK_C), LU_COM: LUCOM_C,
              LU_IND: LUIND_C, LU_RES: LURES_C, BEACH: SAND, PLAZA: PLAZA_C,
              ROAD: SIDEWALK, RAIL: GRAVEL, COM: (150, 150, 146), IND: (136, 128, 112),
@@ -1185,7 +1239,14 @@ class CityRenderer:
              CEMETERY: (78, 128, 62), CONSTRUCTION: (150, 118, 82)}.get(t) or rng.choice(GRASS_C)
         if t != FARM:
             self.diamond(s, x, y, 0, c)
-        if t in (GRASS, PARK, FOREST, LU_RES, RES, CEMETERY):
+        if bare:
+            self.speckle(s, x, y, 0, [shade(c, 0.88), shade(c, 1.07)], 5)
+            for _ in range(rng.choice((0, 0, 1, 1, 2)) if t == GRASS else 0):      # scrub
+                sx, sy = p(x + rng.uniform(.1, .9), y + rng.uniform(.1, .9))
+                g = rng.choice(((112, 122, 72), (96, 110, 66), (134, 128, 82)))
+                s.fill(shade(g, 0.75), (int(sx) - 1, int(sy), 4, 1))
+                s.fill(g, (int(sx) - 1, int(sy) - 2, 3, 2))
+        elif t in (GRASS, PARK, FOREST, LU_RES, RES, CEMETERY):
             self.speckle(s, x, y, 0, [shade(c, 0.85), shade(c, 1.15)], 6)
         elif t == PLAZA:
             for i in (0.33, 0.66):
@@ -2490,8 +2551,7 @@ class City:
         self.proj = Proj(self.n)
         os.makedirs(CACHE_DIR, exist_ok=True)
         base = os.path.splitext(os.path.basename(path))[0]
-        self.season = season_for(self.data["lat"], self.data["lon"]) if Saver.season_override is None \
-            else Saver.season_override
+        self.season = ground_season(self.data)
         self.data["_season"] = self.season
         cache = os.path.join(CACHE_DIR, f"{base}-v{RENDER_VERSION}-{self.season}.png")
         dcache = cache.replace(".png", "-depth.png")
@@ -2502,15 +2562,24 @@ class City:
         else:
             for old in glob.glob(os.path.join(CACHE_DIR, f"{glob.escape(base)}-v*.png")) + \
                     glob.glob(os.path.join(CACHE_DIR, f"{glob.escape(base)}-v*.json")):
-                os.remove(old)
+                # snow comes and goes: keep both winter pictures
+                if self.season in ("winter", "snow") and \
+                        any(f"-v{RENDER_VERSION}-{w}" in old for w in ("winter", "snow")):
+                    continue
+                try:
+                    os.remove(old)
+                except OSError:
+                    pass
             r = CityRenderer(self.data)
             self.surface, depth = r.render()
-            pygame.image.save(self.surface, cache)
             pygame.image.save(depth, dcache)
             with open(cache.replace(".png", "-vents.json"), "w") as f:
                 json.dump(r.emitters, f)
             with open(cache.replace(".png", "-surf.json"), "w") as f:
                 json.dump(r.surf, f)
+            tmp = cache.replace(".png", f".{os.getpid()}.tmp.png")      # last, and all at once:
+            pygame.image.save(self.surface, tmp)                       # its presence means "ready"
+            os.replace(tmp, cache)
         import numpy as np
         # (tobytes + frombuffer is ~50x faster than surfarray.array_red/array3d here)
         W, H = depth.get_size()
@@ -2871,21 +2940,32 @@ def build_graph(lines):
     return nodes, adj
 
 
-def season_for(lat, lon, when=None):
+def season_for(lat, lon, when=None, climate=None, depth=None):
     """'spring' / 'summer' / 'autumn' / 'winter' / 'snow' for today at this place.
-    Meteorological seasons, flipped south of the equator; the tropics stay green;
-    snowy winters only where they're the norm (NE US / Great Lakes)."""
+    Meteorological seasons, flipped south of the equator; warm places stay green.
+    'snow' follows the real snow depth (m) when known, else the climate records."""
     import datetime as _dt
-    m = (when or _dt.date.today()).month
-    if abs(lat) < 31:       # tropics / subtropics (Rio, Hong Kong, New Orleans): green all year
-        return "summer"
+    month = m = (when or _dt.date.today()).month
+    cold = min(climate["t"]) if climate else None
+    if abs(lat) < 31 and (cold is None or cold >= 5) or \
+            cold is not None and cold >= (8 if climate.get("dry") == 2 else 15):
+        return "summer"         # tropics, subtropics, hot deserts: no real winter
     if lat < 0:
         m = (m + 5) % 12 + 1
     s = {12: "winter", 1: "winter", 2: "winter", 3: "spring", 4: "spring", 5: "spring",
          6: "summer", 7: "summer", 8: "summer"}.get(m, "autumn")
-    if s == "winter" and lat > 40.5 and -100 < lon < -30:
-        s = "snow"
+    if s == "summer":
+        return s
+    if depth is not None:
+        return "snow" if depth >= SNOW_COVER else s
+    if climate:
+        return "snow" if climate["t"][month - 1] <= -1 else s
+    if s == "winter" and lat > 40.5 and -100 < lon < -30:      # no records: a rough guess
+        return "snow"
     return s
+
+
+SNOW_COVER = 0.02        # metres of snow lying before the ground turns white
 
 
 def sun_elevation(lat, lon, when=None):
@@ -2932,8 +3012,8 @@ def sky(elev):
     return tint, night
 
 
-WEATHER_URL = ("https://api.open-meteo.com/v1/forecast?latitude={lat:.3f}&longitude={lon:.3f}"
-               "&current=weather_code,cloud_cover&timezone=auto")
+WEATHER_URL = ("https://api.open-meteo.com/v1/forecast?latitude={lat:.2f}&longitude={lon:.2f}"
+               "&current=weather_code,cloud_cover,snow_depth&timezone=auto")
 WEATHER_TTL = 30 * 60
 
 
@@ -2950,7 +3030,7 @@ def weather_from_wmo(code, cover):
     return ("cloudy", 1) if (cover or 0) >= 85 else (None, 1)
 
 
-def fetch_weather(name, lat, lon):
+def fetch_weather(name, lat, lon, timeout=6):
     """Current weather for a city from Open-Meteo (free, no key; only the city's
     coordinates are sent).  Cached for 30 min.  Returns (kind, amount) or raises."""
     import urllib.request
@@ -2961,21 +3041,56 @@ def fetch_weather(name, lat, lon):
     except (OSError, ValueError):
         cache = {}
     hit = cache.get(name)
-    if hit and time.time() - hit["t"] < WEATHER_TTL:
+    if hit and "snow" in hit and time.time() - hit["t"] < WEATHER_TTL:
         return tuple(hit["w"])
     req = urllib.request.Request(WEATHER_URL.format(lat=lat, lon=lon),
                                  headers={"User-Agent": "city-scroller-screensaver/1.0"})
-    with urllib.request.urlopen(req, timeout=6) as r:
+    with urllib.request.urlopen(req, timeout=timeout) as r:
         js = json.load(r)
     cur = js["current"]
     w = weather_from_wmo(cur.get("weather_code"), cur.get("cloud_cover"))
     cache[name] = {"t": time.time(), "w": list(w), "code": cur.get("weather_code"),
-                   "utc_off": js.get("utc_offset_seconds")}
-    tmp = path + ".tmp"
+                   "utc_off": js.get("utc_offset_seconds"), "snow": cur.get("snow_depth")}
+    tmp = f"{path}.{os.getpid()}.{time.monotonic_ns()}.tmp"
     with open(tmp, "w") as f:
         json.dump(cache, f)
     os.replace(tmp, path)
     return w
+
+
+_no_net_until = 0.0
+
+
+def snow_depth(name, lat, lon):
+    """Snow lying at a city now, in metres: from a weather report up to 12 h old, else
+    asked for (briefly).  None when it can't be found out."""
+    global _no_net_until
+    try:
+        with open(os.path.join(CACHE_DIR, "weather.json")) as f:
+            hit = json.load(f).get(name, {})
+        if "snow" in hit and time.time() - hit["t"] < 12 * 3600:
+            return hit["snow"]
+    except (OSError, ValueError):
+        pass
+    if time.monotonic() < _no_net_until:
+        return None
+    try:
+        fetch_weather(name, lat, lon, timeout=3)
+        with open(os.path.join(CACHE_DIR, "weather.json")) as f:
+            return json.load(f)[name]["snow"]
+    except Exception:                      # offline: don't hold up every city change
+        _no_net_until = time.monotonic() + 600
+        return None
+
+
+def ground_season(data):
+    """The season a city should be drawn in right now."""
+    if Saver.season_override is not None:
+        return Saver.season_override
+    lat, lon, cl = data["lat"], data["lon"], data.get("climate")
+    if season_for(lat, lon, climate=cl, depth=0) == "summer":
+        return "summer"                    # snow isn't a question here
+    return season_for(lat, lon, climate=cl, depth=snow_depth(data["name"], lat, lon))
 
 
 def city_utc_offset(name, lon):
@@ -3784,6 +3899,7 @@ class Saver:
             import threading
             self._wx = None
             city = c
+            upcoming = self.order[-1] if self.order else None
 
             def job():
                 try:
@@ -3793,6 +3909,10 @@ class Saver:
                     res = self.pick_weather(random.Random())
                 if self.city is city:
                     self._wx = res
+                try:
+                    self.prepare(upcoming)
+                except Exception as e:
+                    print(f"preparing the next city failed ({e})", file=sys.stderr, flush=True)
             threading.Thread(target=job, daemon=True).start()
         free = [b for b in self.boats if isinstance(b, Boat)]
         for b in free:
@@ -3808,7 +3928,29 @@ class Saver:
         if not self.order:
             self.order = self.paths[:]
             self.rng.shuffle(self.order)
-        self.load(self.order.pop())
+        path = self.order.pop()
+        if not self.order:                   # always know what comes after
+            self.order = self.paths[:]
+            self.rng.shuffle(self.order)
+        self.load(path)
+
+    def prepare(self, path):
+        """(background) Look up the next city's snow, and if it needs a new picture
+        (first visit, snow came or went), have another process draw it meanwhile."""
+        if not path:
+            return
+        with open(path) as f:
+            data = json.load(f)
+        season = ground_season(data)
+        base = os.path.splitext(os.path.basename(path))[0]
+        cache = os.path.join(CACHE_DIR, f"{base}-v{RENDER_VERSION}-{season}.png")
+        if os.path.exists(cache) and os.path.getmtime(cache) >= os.path.getmtime(path):
+            return
+        import subprocess
+        env = {k: v for k, v in os.environ.items() if k not in ("XSCREENSAVER_WINDOW", "SDL_WINDOWID")}
+        subprocess.run(["nice", "-n", "10", sys.executable, os.path.abspath(__file__), "--render", path],
+                       env=dict(env, SDL_VIDEODRIVER="dummy"), stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=300)
 
     def on_map(self, pt):
         """True if the whole view at camera position pt shows map (the map is a
@@ -4533,6 +4675,11 @@ def main():
             t0 = time.time()
             City(path)
             print(f"rendered {os.path.basename(path)} in {time.time() - t0:.1f}s", flush=True)
+        return
+    if "--render" in args:                   # one city (used in the background)
+        pygame.init()
+        pygame.display.set_mode((1, 1), pygame.HIDDEN)
+        City(args[args.index("--render") + 1])
         return
     if "--snapshot" in args:
         i = args.index("--snapshot")
