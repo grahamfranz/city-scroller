@@ -2206,8 +2206,8 @@ class City:
             if self.is_water(int(bx), int(by)):
                 self.buoys.append((bx, by, "swim"))
                 last = (bx, by)
-        side = 1
-        for route in self.ferries[:6]:
+        pairs = []
+        for route in self.ferries:
             acc = 0.0
             for (x0, y0), (x1, y1) in zip(route, route[1:]):
                 L = math.hypot(x1 - x0, y1 - y0)
@@ -2216,12 +2216,19 @@ class City:
                 ux, uy = (x1 - x0) / L, (y1 - y0) / L
                 t = 6.0 - acc
                 while t < L:
-                    for sd, kind in ((1, "red"), (-1, "green")):
-                        bx, by = x0 + ux * t - uy * 1.1 * sd, y0 + uy * t + ux * 1.1 * sd
-                        if all(self.is_water(int(bx + dx), int(by + dy)) for dx, dy in ((0, 0), (1, 0), (0, 1), (-1, 0), (0, -1))):
-                            self.buoys.append((bx, by, kind))
-                    t += 12.0
-                acc = (acc + L) % 12.0
+                    cx, cy = x0 + ux * t, y0 + uy * t
+                    # one pair per stretch of channel: overlapping routes share markers
+                    if len(pairs) < 24 and all(math.hypot(cx - px, cy - py) > 9 for px, py in pairs):
+                        placed = False
+                        for sd, kind in ((1, "red"), (-1, "green")):
+                            bx, by = cx - uy * 1.1 * sd, cy + ux * 1.1 * sd
+                            if all(self.is_water(int(bx + dx), int(by + dy)) for dx, dy in ((0, 0), (1, 0), (0, 1), (-1, 0), (0, -1))):
+                                self.buoys.append((bx, by, kind))
+                                placed = True
+                        if placed:
+                            pairs.append((cx, cy))
+                    t += 16.0
+                acc = (acc + L) % 16.0
         sp = [self.proj(gx, gy, WATER_Z) for gx, gy, _, _ in self.surf]
         self.surf_sx = np.array([q[0] for q in sp], dtype=np.float32)
         self.surf_sy = np.array([q[1] for q in sp], dtype=np.float32)
@@ -2252,28 +2259,34 @@ class City:
         if self._lights is None:
             import numpy as np
             rgb = pygame.surfarray.pixels3d(self.surface)
-            lit = (rgb[..., 0] == 250) & (rgb[..., 1] == 230) & (rgb[..., 2] == 150)
-            del rgb
+            # one packed colour key, then cheap exact matches for the marker colours
+            key = (rgb[..., 0].astype(np.uint32) << 16) | (rgb[..., 1].astype(np.uint32) << 8) | rgb[..., 2]
+            lit = key == (250 << 16 | 230 << 8 | 150)
             arr = np.zeros(lit.shape + (3,), dtype=np.int16)
-            # snow stays bright at night (reflected city light): bluish-white ground
-            rgb = pygame.surfarray.pixels3d(self.surface)
-            r, g, b = (rgb[..., i].astype(np.int16) for i in range(3))
-            snow = (r > 200) & (b >= r + 4) & (g >= r)
-            del rgb, r, g, b
-            arr[snow] = (70, 80, 100)
-            arr[lit] = (255, 214, 120)
-            rgb = pygame.surfarray.pixels3d(self.surface)
-            for col, glow in zip(NEON, NEON_GLOW):
-                m = (rgb[..., 0] == col[0]) & (rgb[..., 1] == col[1]) & (rgb[..., 2] == col[2])
-                if not m.any():
-                    continue
-                halo = np.zeros_like(m)
-                halo[1:, :] |= m[:-1, :]; halo[:-1, :] |= m[1:, :]
-                halo[:, 1:] |= m[:, :-1]; halo[:, :-1] |= m[:, 1:]
-                halo &= ~m
-                arr[halo] += tuple(int(c * 0.35) for c in glow)
-                arr[m] = glow
+            if self.season == "snow":
+                # snow stays bright at night (reflected city light): bluish-white ground
+                r, g, b = (rgb[..., i].astype(np.int16) for i in range(3))
+                snow = (r > 200) & (b >= r + 4) & (g >= r)
+                arr[snow] = (70, 80, 100)
+                del r, g, b, snow
             del rgb
+            arr[lit] = (255, 214, 120)
+            W, H = lit.shape
+            nk = np.array([c[0] << 16 | c[1] << 8 | c[2] for c in NEON], dtype=np.uint32)
+            cand = np.nonzero((key >= nk.min()) & (key <= nk.max()))
+            ck = key[cand]
+            del key
+            for col_k, glow in zip(nk, NEON_GLOW):
+                sel = ck == col_k
+                if not sel.any():
+                    continue
+                px, py = cand[0][sel], cand[1][sel]
+                halo = np.array([int(c * 0.35) for c in glow], dtype=np.int16)
+                for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                    hx, hy = px + dx, py + dy
+                    ok = (hx >= 0) & (hx < W) & (hy >= 0) & (hy < H)
+                    np.add.at(arr, (hx[ok], hy[ok]), halo)
+                arr[px, py] = glow
             depth = self.depth
             W, H = lit.shape
             pool = ((0, 0, 150, 120, 70), (1, 0, 80, 62, 34), (-1, 0, 80, 62, 34),
@@ -2281,6 +2294,7 @@ class City:
                     (1, 1, 34, 26, 14), (-1, 1, 34, 26, 14), (1, -1, 34, 26, 14), (-1, -1, 34, 26, 14),
                     (3, 0, 16, 12, 6), (-3, 0, 16, 12, 6), (0, 2, 16, 12, 6))
             n = self.n
+            lamps = []
             for rc, pts in self.data.get("roads", ()):
                 off = ROAD_W[rc] + 0.07
                 carry = 0.0
@@ -2299,12 +2313,18 @@ class City:
                         if not (0 <= gx < n and 0 <= gy < n):
                             continue
                         sx, sy = self.proj(gx, gy)
-                        lim = int(gx) + int(gy) + 1
-                        for dx, dy, r, g, b in pool:
-                            px, py = int(sx) + dx, int(sy) + dy
-                            if 0 <= px < W and 0 <= py < H and depth[px, py] <= lim:
-                                arr[px, py] += (r, g, b)
+                        lamps.append((int(sx), int(sy), int(gx) + int(gy) + 1))
                     carry = t - L
+            # all lamp pools at once (a per-pixel Python loop took ~1 s)
+            if lamps:
+                L_ = np.array(lamps, dtype=np.int32)
+                d8 = depth.astype(np.int32) if depth.dtype != np.int32 else depth
+                for dx, dy, r, g, b in pool:
+                    px, py = L_[:, 0] + dx, L_[:, 1] + dy
+                    ok = (px >= 0) & (px < W) & (py >= 0) & (py < H)
+                    px, py, lim = px[ok], py[ok], L_[ok, 2]
+                    vis = d8[px, py] <= lim
+                    np.add.at(arr, (px[vis], py[vis]), np.array((r, g, b), dtype=np.int16))
             np.clip(arr, 0, 255, out=arr)
             self._lights = pygame.surfarray.make_surface(arr.astype(np.uint8))
         return self._lights
@@ -2847,7 +2867,20 @@ class GraphMover:
         gy = ay + (by - ay) * f + dx * lane
         self.g = (gx, gy)
         z = BRIDGE_Z if self.city.bridge(int(gx), int(gy)) else 0
+        # near a tunnel mouth: dip down the ramp, then gone before the mouth itself
+        d = 9.0
+        if self.b in self.portal_set:
+            d = L - self.t
+        if self.a in self.portal_set:
+            d = min(d, self.t)
+        self.hidden = d < self.HIDE
+        if d < self.RAMP:
+            z -= 5 * (1 - d / self.RAMP)
         return self.city.proj(gx, gy, z), (dx, dy)
+
+    hidden = False
+    RAMP = 1.3       # length of the darkened ramp at each mouth (tiles)
+    HIDE = 0.6
 
     def depth_limit(self):
         return int(self.g[0]) + int(self.g[1]) + 1
@@ -2861,13 +2894,16 @@ class GraphTrain(GraphMover):
         self.color = rng.choice(((200, 200, 205), (210, 60, 50), (60, 110, 180), (230, 190, 60)))
 
     def through_tunnel(self):
-        self.trail = []          # emerge from the far portal, not stretched across the map
+        # carriages still outside follow the old track into the mouth; the break
+        # stops one being drawn stretched from one portal to the other
+        self.trail.append(None)
 
     def update(self, dt):
         super().update(dt)
         (sx, sy), _ = self.pos(0)
-        if not self.trail or math.hypot(sx - self.trail[-1][0], sy - self.trail[-1][1]) >= 1:
-            self.trail.append((sx, sy))
+        last = self.trail[-1] if self.trail else None
+        if last is None or math.hypot(sx - last[0], sy - last[1]) >= 1:
+            self.trail.append((sx, sy, self.hidden))
             self.trail = self.trail[-(self.cars * 8 + 2):]
 
 
@@ -2925,13 +2961,14 @@ class Train(Mover):
         self.color = rng.choice(((200, 200, 205), (210, 60, 50), (60, 110, 180), (230, 190, 60)))
 
     def through_tunnel(self):
-        self.trail = []          # emerge from the far portal, not stretched across the map
+        self.trail.append(None)
 
     def update(self, dt):
         super().update(dt)
         (sx, sy), _ = self.pos(0)
-        if not self.trail or math.hypot(sx - self.trail[-1][0], sy - self.trail[-1][1]) >= 1:
-            self.trail.append((sx, sy))
+        last = self.trail[-1] if self.trail else None
+        if last is None or math.hypot(sx - last[0], sy - last[1]) >= 1:
+            self.trail.append((sx, sy, False))
             self.trail = self.trail[-(self.cars * 8 + 2):]
 
 
@@ -2972,6 +3009,7 @@ class Boat:
             else:
                 self.kind = "speed"
         self.others = ()
+        self.seed = rng.randrange(97)          # fixed paint/cargo per boat
         self.turn_to, self.wait, self.patience = None, 0.0, 2.0
         if route:
             segs = [math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(route, route[1:])]
@@ -3301,6 +3339,7 @@ class Saver:
         self.clouds = [Cloud(rng, W, H) for _ in range(16)]
         self.flocks = [] if self.calm else [Flock(self, rng) for _ in range(3)]
         self.people_setup()
+        _ = self.city.lights      # build the night layer now, not as a hitch on the first dark frame
         self.weather, self.wx_amount = None, 1
         self.drops = []
         self.next_flash = 0
@@ -3786,7 +3825,7 @@ class Saver:
             n = 5
             for i in range(n):
                 u0 = -L * 0.3 + i * L * 0.7 / n
-                c = cols[(i + int(gx * 3)) % len(cols)]
+                c = cols[(i * 3 + b.seed) % len(cols)]
                 cabin(u0, u0 + L * 0.7 / n * 0.9, B * 0.8, hull_h, 3, shade(c, 0.8), c)
             cabin(-L * 0.48, -L * 0.36, B * 0.7, hull_h, 6, (236, 236, 236), (210, 210, 210))
         elif kind == "sail":
@@ -3880,7 +3919,10 @@ class Saver:
                 i = len(trail) - 1 - k * 8
                 if i < 1:
                     break
-                (ax, ay), (bx, by) = trail[i], trail[max(0, i - 6)]
+                seg = trail[max(0, i - 6):i + 1]
+                if any(q is None or q[2] for q in seg):      # in a tunnel (or across the jump)
+                    continue
+                (ax, ay, _), (bx, by, _) = trail[i], trail[max(0, i - 6)]
                 if not self.visible(ax, ay, 20):
                     continue
                 for j in range(7):
@@ -3895,7 +3937,7 @@ class Saver:
         lamps = []
         for c in self.cars:
             (sx, sy), (dx, dy) = c.pos()
-            if not self.visible(sx, sy, 4):
+            if getattr(c, "hidden", False) or not self.visible(sx, sy, 4):
                 continue
             lim = c.depth_limit()
             lamps.append((sx, sy, dx, dy, lim))
@@ -3976,8 +4018,9 @@ class Saver:
                 self.put(view, int(sx + ux * 4.2), int(sy + uy * 4.2), beam, lim)
                 self.put(view, int(sx - ux * 2.4), int(sy - uy * 2.4), tail, lim)
             for tr in self.trains:          # train headlight
-                if len(tr.trail) > 3:
-                    (ax, ay), (bx, by) = tr.trail[-1], tr.trail[-3]
+                seg = tr.trail[-3:]
+                if len(tr.trail) > 3 and not any(q is None or q[2] for q in seg):
+                    (ax, ay, _), (bx, by, _) = tr.trail[-1], tr.trail[-3]
                     ux, uy = ax - bx, ay - by
                     l = math.hypot(ux, uy) or 1
                     self.put(view, int(ax + ux / l * 2), int(ay + uy / l * 2) - 1, head, tr.depth_limit())
