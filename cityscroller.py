@@ -4342,15 +4342,16 @@ class Saver:
     calm = False             # no people, birds or sky visitors (settings.json "calm": true, or --calm)
     VISIT_GAP = (6 * 60, 14 * 60)   # seconds between sky visitors
 
-    def __init__(self, screen, scale, city_secs, speed):
+    def __init__(self, screen, scale, city_secs, speed, remember=False):
         self.screen = screen
+        self.remember = remember     # note which cities have been shown, for the next start
         self.scale = scale
         self.city_secs = city_secs
         self.speed = speed
         self.paths = sorted(glob.glob(os.path.join(DATA_DIR, "*.json")))
         if not self.paths:
             raise SystemExit("No cities found. Run fetch_cities.py first.")
-        self.order = []
+        self.path = self.upcoming = None
         self.font = pygame.font.Font(None, 16)
         self.rng = random.Random()
         sw, sh = screen.get_size()
@@ -4403,7 +4404,7 @@ class Saver:
             import threading
             self._wx = None
             city = c
-            upcoming = self.order[-1] if self.order else None
+            upcoming = self.upcoming
 
             def job():
                 try:
@@ -4428,15 +4429,46 @@ class Saver:
         self.cam = self.rand_point()
         self.target = self.rand_point(far_from=self.cam)
 
+    SEEN_FILE = os.path.join(CACHE_DIR, "shown.json")
+
+    def seen(self):
+        """When each city was last shown: {file name: time}."""
+        try:
+            with open(self.SEEN_FILE) as f:
+                return dict(json.load(f))
+        except (OSError, ValueError, TypeError):
+            return {}
+
+    def mark_seen(self):
+        self.marked = True
+        if not self.remember or not self.path:
+            return
+        seen = self.seen()
+        seen[os.path.basename(self.path)] = time.time()
+        tmp = f"{self.SEEN_FILE}.{os.getpid()}.tmp"
+        try:
+            with open(tmp, "w") as f:
+                json.dump(seen, f)
+            os.replace(tmp, self.SEEN_FILE)
+        except OSError:
+            pass
+
+    def pick_city(self, *but):
+        """A city not shown yet, else one of the few not shown for longest.  (The saver
+        is often on for a minute or two: a fresh shuffle each time would keep missing some.)"""
+        seen = self.seen()
+        pool = [p for p in self.paths if p not in but] or self.paths
+        new = [p for p in pool if os.path.basename(p) not in seen]
+        pool.sort(key=lambda p: seen.get(os.path.basename(p), 0))
+        return self.rng.choice(new or pool[:5])
+
     def next_city(self):
-        if not self.order:
-            self.order = self.paths[:]
-            self.rng.shuffle(self.order)
-        path = self.order.pop()
-        if not self.order:                   # always know what comes after
-            self.order = self.paths[:]
-            self.rng.shuffle(self.order)
-        self.load(path)
+        if self.path:
+            self.mark_seen()
+        self.path = self.upcoming or self.pick_city()
+        self.upcoming = self.pick_city(self.path)        # always know what comes after
+        self.marked = False
+        self.load(self.path)
 
     def prepare(self, path):
         """(background) Look up the next city's snow, and if it needs a new picture
@@ -5195,6 +5227,8 @@ class Saver:
                    max(1, s))
 
         el = now - self.started
+        if el > 8 and not self.marked:       # long enough to count as shown
+            self.mark_seen()
         fade = 0
         if el < 1.5:
             fade = 1 - el / 1.5
@@ -5278,7 +5312,7 @@ def main():
         pygame.display.set_caption("City Scroller")
     if screen.get_height() < 600 and scale > 1:
         scale = 1      # small preview window in the settings dialog
-    saver = Saver(screen, scale, city_secs=120, speed=12)
+    saver = Saver(screen, scale, city_secs=120, speed=12, remember=screen.get_height() >= 600)
     clock = pygame.time.Clock()
     last = time.monotonic()
     fps, fps_t = 30, -1e9
