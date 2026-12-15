@@ -40,7 +40,7 @@ import pygame  # noqa: E402
 
 DATA_DIR = os.path.expanduser("~/.local/share/city-scroller/cities")
 CACHE_DIR = os.path.expanduser("~/.cache/city-scroller")
-RENDER_VERSION = 28
+RENDER_VERSION = 29
 
 TW, TH = 32, 16          # tile diamond size in base pixels
 HW, HH = TW // 2, TH // 2
@@ -1445,6 +1445,7 @@ class CityRenderer:
                     start = 8
                 self.windows(s, face[0], face[1], h, col, b["lit"] * litf, wr,
                              3 if win_kind == "tower" else 4, win_kind, start)
+                self.neon_sign(s, x, y, b, face, h, wr)
             elif kind == "garage":
                 for k in range(4, int(h) - 1, 5):
                     pygame.draw.line(s, (60, 60, 64), (face[0][0], face[0][1] - k), (face[1][0], face[1][1] - k), 2)
@@ -1502,6 +1503,30 @@ class CityRenderer:
                 s.fill((210, 40, 40), (int(sx) - 3, int(sy) - 1, 7, 2))
                 s.fill((210, 40, 40), (int(sx) - 1, int(sy) - 3, 2, 6))
 
+    def neon_sign(self, s, x, y, b, face, h, rng):
+        """Now and then a sign on a shopping/commercial street: a vertical blade on
+        mid-rise blocks, a strip over the shopfront otherwise.  More of them where
+        the city is dense; none on quiet residential streets."""
+        if not (b["zone"] == COM or b.get("shops")) or not self.near_road(x, y):
+            return
+        if "neon_p" not in b:
+            cx, cy = b["center"]
+            b["neon_p"] = 0.04 + 0.16 * self.local_density(cx, cy) ** 1.5
+        if rng.random() >= b["neon_p"]:
+            return
+        (ax, ay), (bx, by) = face[0], face[1]
+        u = rng.uniform(0.2, 0.75)
+        px, py = ax + (bx - ax) * u, ay + (by - ay) * u
+        col = NEON[rng.randrange(len(NEON))]
+        if 3 <= b["levels"] <= 14 and h >= 18 and rng.random() < 0.6:
+            L = int(min(h - 8, rng.randint(8, 16)))
+            s.fill((40, 40, 46), (int(px) - 1, int(py) - 6 - L, 4, L + 1))          # the blade
+            s.fill(col, (int(px), int(py) - 6 - L + 1, 2, L - 1))
+        else:
+            v = min(0.95, u + 0.28)
+            qx, qy = ax + (bx - ax) * v, ay + (by - ay) * v
+            pygame.draw.line(s, col, (int(px), int(py) - 6), (int(qx), int(qy) - 6), 2)
+
     def near_road(self, x, y):
         return any(self.tile(x + dx, y + dy) == ROAD for dx, dy in ((1, 0), (0, 1)))
 
@@ -1556,6 +1581,29 @@ class CityRenderer:
                 if rng.random() < 0.6:
                     sx, sy = p(x + rng.uniform(.2, .8), y + rng.uniform(.2, .8), h)
                     s.fill(rng.choice(CAR_COLORS), (int(sx) - 1, int(sy) - 1, 3, 2))
+
+        self.roof_clutter(s, x, y, b, h, top_c)
+
+    def roof_clutter(self, s, x, y, b, h, top_c):
+        """Air-conditioning units and solar panels on flat roofs (sparingly)."""
+        kind = b["kind"]
+        if kind in ("stadium", "greenhouse", "garage", "station", "church", "mosque", "temple"):
+            return
+        r = random.Random(hash((self.name, "roof", x, y)))
+        big = kind in ("tower", "ind", "civic", "hospital") or b["zone"] == COM
+        if r.random() < (0.22 if big else 0.07):
+            for _ in range(r.choice((1, 1, 2))):            # AC units: a box with a fan
+                gx, gy = x + r.uniform(0.2, 0.7), y + r.uniform(0.2, 0.7)
+                self.box(s, gx, gy, gx + 0.12, gy + 0.12, h, 2, (176, 178, 182))
+                fx, fy = self.p(gx + 0.06, gy + 0.06, h + 2)
+                s.fill((90, 92, 96), (int(fx) - 1, int(fy), 2, 1))
+        low = b["levels"] <= 5
+        if (kind == "ind" and r.random() < 0.2) or (low and kind == "apt" and r.random() < 0.05):
+            # a small array of solar panels in rows
+            for k in range(3):
+                v = 0.22 + k * 0.2
+                self.sub(s, x, y, h, (44, 62, 104), 0.2, v, 0.8, v + 0.13)
+                self.line(s, (92, 118, 170), (x + 0.2, y + v), (x + 0.8, y + v), h)
 
     def tile_hip(self, s, x, y, x0, y0, x1, y1, h, r):
         p = self.p
@@ -2148,6 +2196,32 @@ class City:
         pts = [self.proj(x + 0.5, y + 0.5, WATER_Z) for x, y in self.water]
         self.water_sx = np.array([p[0] for p in pts], dtype=np.float32)
         self.water_sy = np.array([p[1] for p in pts], dtype=np.float32)
+        # buoys: a line of swimming-area buoys off beaches, channel markers by ferry routes
+        self.buoys = []                      # (gx, gy, kind)
+        last = None
+        for gx, gy, nx, ny in self.surf:
+            bx, by = gx + nx * 2.4, gy + ny * 2.4
+            if last and math.hypot(bx - last[0], by - last[1]) < 2.2:
+                continue
+            if self.is_water(int(bx), int(by)):
+                self.buoys.append((bx, by, "swim"))
+                last = (bx, by)
+        side = 1
+        for route in self.ferries[:6]:
+            acc = 0.0
+            for (x0, y0), (x1, y1) in zip(route, route[1:]):
+                L = math.hypot(x1 - x0, y1 - y0)
+                if L < 1e-6:
+                    continue
+                ux, uy = (x1 - x0) / L, (y1 - y0) / L
+                t = 6.0 - acc
+                while t < L:
+                    for sd, kind in ((1, "red"), (-1, "green")):
+                        bx, by = x0 + ux * t - uy * 1.1 * sd, y0 + uy * t + ux * 1.1 * sd
+                        if all(self.is_water(int(bx + dx), int(by + dy)) for dx, dy in ((0, 0), (1, 0), (0, 1), (-1, 0), (0, -1))):
+                            self.buoys.append((bx, by, kind))
+                    t += 12.0
+                acc = (acc + L) % 12.0
         sp = [self.proj(gx, gy, WATER_Z) for gx, gy, _, _ in self.surf]
         self.surf_sx = np.array([q[0] for q in sp], dtype=np.float32)
         self.surf_sy = np.array([q[1] for q in sp], dtype=np.float32)
@@ -2188,6 +2262,18 @@ class City:
             del rgb, r, g, b
             arr[snow] = (70, 80, 100)
             arr[lit] = (255, 214, 120)
+            rgb = pygame.surfarray.pixels3d(self.surface)
+            for col, glow in zip(NEON, NEON_GLOW):
+                m = (rgb[..., 0] == col[0]) & (rgb[..., 1] == col[1]) & (rgb[..., 2] == col[2])
+                if not m.any():
+                    continue
+                halo = np.zeros_like(m)
+                halo[1:, :] |= m[:-1, :]; halo[:-1, :] |= m[1:, :]
+                halo[:, 1:] |= m[:, :-1]; halo[:, :-1] |= m[:, 1:]
+                halo &= ~m
+                arr[halo] += tuple(int(c * 0.35) for c in glow)
+                arr[m] = glow
+            del rgb
             depth = self.depth
             W, H = lit.shape
             pool = ((0, 0, 150, 120, 70), (1, 0, 80, 62, 34), (-1, 0, 80, 62, 34),
@@ -2252,6 +2338,19 @@ def tame(c, lo=46, hi=232):
     return (int(min(255, r)), int(min(255, g)), int(min(255, b)))
 
 
+SETTINGS = os.path.expanduser("~/.config/city-scroller/settings.json")
+
+
+def load_settings():
+    """Optional settings file, e.g. {"calm": true}."""
+    try:
+        with open(SETTINGS) as f:
+            v = json.load(f)
+        return v if isinstance(v, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
 def on_battery():
     """True when running on battery (Linux sysfs; anything unknown counts as mains)."""
     base = "/sys/class/power_supply"
@@ -2269,6 +2368,12 @@ def on_battery():
         return bool(mains) and not any(mains)
     except OSError:
         return False
+
+
+# neon signs are painted in these exact colours; at night the lights layer finds
+# them and makes them glow (so whatever stands in front hides the glow too)
+NEON = ((237, 73, 151), (73, 207, 231), (241, 203, 61), (121, 233, 107), (181, 97, 241))
+NEON_GLOW = ((255, 90, 185), (90, 235, 255), (255, 225, 95), (150, 255, 130), (210, 130, 255))
 
 
 def stitch_routes(routes, join=0.6, min_len=12):
@@ -2455,6 +2560,11 @@ def fireworks_due(lat, lon, utc_off, when=None):
     if 41 < lat < 51.5 and -5 < lon < 9.7 and ((m, d) == (7, 14) and h == 23 or (m, d) == (7, 15) and h == 0 and mi < 30):
         return True
     return False
+
+
+PEOPLE_CLOTHES = ((200, 60, 50), (50, 80, 160), (230, 230, 226), (40, 40, 44), (220, 180, 60),
+                  (70, 130, 80), (150, 90, 150), (110, 110, 118), (230, 120, 60))
+PEOPLE_SKIN = ((236, 200, 170), (205, 160, 120), (160, 110, 75), (110, 74, 50), (60, 44, 34))
 
 
 def tinted(c, tint):
@@ -3142,6 +3252,7 @@ class Saver:
     season_override = None  # set by --season= for testing
     weather_override = None  # set by --weather=rain|snow|clear for testing
     visitor_override = None  # set by --visitor=balloon|blimp|ufo|fireworks for testing
+    calm = False             # no people, birds or sky visitors (settings.json "calm": true, or --calm)
     VISIT_GAP = (6 * 60, 14 * 60)   # seconds between sky visitors
 
     def __init__(self, screen, scale, city_secs, speed):
@@ -3188,7 +3299,8 @@ class Saver:
             self.boats += [CanalBoat(c, rng) for _ in range(min(10, len(c.canal_water) // 70))]
         W, H = c.surface.get_size()
         self.clouds = [Cloud(rng, W, H) for _ in range(16)]
-        self.flocks = [Flock(self, rng) for _ in range(3)]
+        self.flocks = [] if self.calm else [Flock(self, rng) for _ in range(3)]
+        self.people_setup()
         self.weather, self.wx_amount = None, 1
         self.drops = []
         self.next_flash = 0
@@ -3261,6 +3373,7 @@ class Saver:
         for m in self.cars + self.trains + self.boats + self.clouds + self.flocks:
             m.update(dt)
         self.update_sky_show(dt)
+        self.update_people(dt)
 
     def update_sky_show(self, dt):
         now = time.monotonic()
@@ -3295,7 +3408,7 @@ class Saver:
                 self.next_visit = now + random.uniform(*self.VISIT_GAP)
         elif now > self.next_visit:
             self.next_visit = now + random.uniform(*self.VISIT_GAP)
-            if self.weather in (None, "cloudy"):
+            if self.weather in (None, "cloudy") and not self.calm:
                 rng = random.Random()
                 if night > 0.5:
                     kind = "ufo" if rng.random() < 0.5 else "blimp"
@@ -3404,6 +3517,166 @@ class Saver:
             surf.fill(col)
             cache[slot] = c = (key, surf)
         return c[1]
+
+    def draw_buoys(self, view, now, ix, iy):
+        c = self.city
+        p = c.proj
+        wm, depth = c.watermask, c.depth
+        W_, H_ = wm.shape
+        night = getattr(self, "night", 0)
+        if c.season in ("winter", "snow"):
+            show = ("red", "green")          # swimming lines come out for the season
+        else:
+            show = ("red", "green", "swim")
+        for i, (gx, gy, kind) in enumerate(c.buoys):
+            if kind not in show:
+                continue
+            sx, sy = p(gx, gy, WATER_Z)
+            if not (ix - 4 <= sx < ix + self.vw + 4 and iy - 8 <= sy < iy + self.vh + 4):
+                continue
+            x, y = int(sx), int(sy)
+            if not (0 <= x < W_ and 0 <= y < H_) or not wm[x, y] or depth[x, y] > int(gx) + int(gy) + 1:
+                continue
+            bob = int(round(math.sin(now * 1.8 + i * 1.3) * 0.6))
+            vx, vy = x - ix, y - iy + bob
+            if kind == "swim":
+                view.fill((240, 170, 40), (vx, vy - 1, 2, 2))
+            else:
+                col = (210, 50, 44) if kind == "red" else (40, 150, 70)
+                view.fill(col, (vx, vy - 3, 2, 3))
+                view.fill(shade(col, 0.6), (vx, vy - 1, 2, 1))
+                view.fill((60, 60, 64), (vx, vy - 5, 1, 2))
+                if night > 0.3 and (now + i * 0.7) % 4 < 0.4:      # flashing light
+                    view.fill((255, 120, 110) if kind == "red" else (130, 255, 150), (vx - 1, vy - 6, 3, 2))
+            view.fill((30, 70, 140), (vx - 1, vy + 1, 4, 1))          # a little wake ring
+
+    # ------------------------------------------------------------- people
+    WALKABLE = None
+
+    def people_setup(self):
+        """Candidate spots for pedestrians (plazas, pedestrian streets, parks, dry
+        sand) and swimmers (just off beaches), with their screen positions."""
+        import numpy as np
+        c = self.city
+        n = c.n
+        walk = []
+        for y in range(n):
+            for x in range(n):
+                t = c.tiles[y][x]
+                if t in (PLAZA, PARK, BEACH):
+                    walk.append((x, y, t))
+        self.walk_tiles = walk
+        self.walk_set = {(x, y) for x, y, _ in walk}
+        pts = [c.proj(x + 0.5, y + 0.5) for x, y, _ in walk]
+        self.walk_sx = np.array([q[0] for q in pts] or [0], dtype=np.float32)
+        self.walk_sy = np.array([q[1] for q in pts] or [0], dtype=np.float32)
+        self.people = []
+        self.swimmers = []
+
+    def people_target(self):
+        """How many walkers to keep on screen: sparse, fewer at night, in bad
+        weather and in winter."""
+        if self.calm:
+            return 0
+        k = 1.0
+        night = getattr(self, "night", 0)
+        k *= 1 - 0.8 * night
+        if self.weather in ("rain", "storm", "snow"):
+            k *= 0.25
+        elif self.weather == "fog":
+            k *= 0.6
+        if self.city.season in ("winter", "snow"):
+            k *= 0.6
+        return k
+
+    def update_people(self, dt):
+        if not hasattr(self, "walk_tiles"):
+            return
+        import numpy as np
+        rng = random.Random()
+        c = self.city
+        ix, iy = self.cam
+        # tiles on screen
+        on = ((self.walk_sx > ix - 30) & (self.walk_sx < ix + self.vw + 30) &
+              (self.walk_sy > iy - 30) & (self.walk_sy < iy + self.vh + 30)).nonzero()[0]
+        k = self.people_target()
+        want = int(min(40, len(on) / 7) * k) if len(self.walk_tiles) else 0
+        alive = []
+        for pp in self.people:
+            sx, sy = c.proj(pp[0], pp[1])
+            if ix - 60 < sx < ix + self.vw + 60 and iy - 60 < sy < iy + self.vh + 60:
+                alive.append(pp)
+        self.people = alive
+        while len(self.people) < want and len(on):
+            x, y, t = self.walk_tiles[int(on[rng.randrange(len(on))])]
+            if t == BEACH and (c.season in ("winter", "snow") or getattr(self, "night", 0) > 0.3):
+                continue_ok = False
+            else:
+                continue_ok = True
+            if not continue_ok:
+                if rng.random() < 0.9:
+                    break
+                continue
+            a = rng.uniform(0, 2 * math.pi)
+            self.people.append([x + rng.random(), y + rng.random(), math.cos(a), math.sin(a),
+                                rng.uniform(0.05, 0.09), rng.choice(PEOPLE_CLOTHES), rng.choice(PEOPLE_SKIN),
+                                rng.uniform(0, 10)])
+        if len(self.people) > want + 3:
+            self.people = self.people[:want]
+        for pp in self.people:
+            pp[7] -= dt
+            if pp[7] <= 0:                         # now and then, a new direction (or a pause)
+                a = rng.uniform(0, 2 * math.pi)
+                spd = 0 if rng.random() < 0.2 else rng.uniform(0.05, 0.09)
+                pp[2], pp[3], pp[4], pp[7] = math.cos(a), math.sin(a), spd, rng.uniform(3, 12)
+            nx, ny = pp[0] + pp[2] * pp[4] * dt, pp[1] + pp[3] * pp[4] * dt
+            if (int(nx), int(ny)) in self.walk_set:
+                pp[0], pp[1] = nx, ny
+            else:
+                pp[2], pp[3] = -pp[2], -pp[3]
+        # swimmers: summer days off beaches, a handful
+        sun = getattr(self, "sun_up", True) and getattr(self, "night", 0) < 0.2
+        swim_ok = (not self.calm and c.season == "summer" and sun and self.weather is None and len(c.surf))
+        if not swim_ok:
+            self.swimmers = []
+        else:
+            sx_, sy_ = c.surf_sx, c.surf_sy
+            ons = ((sx_ > ix) & (sx_ < ix + self.vw) & (sy_ > iy) & (sy_ < iy + self.vh)).nonzero()[0]
+            target = min(14, len(ons) // 8)
+            self.swimmers = [sw for sw in self.swimmers if sw[3] in set(ons.tolist())]
+            while len(self.swimmers) < target:
+                i = int(ons[rng.randrange(len(ons))])
+                gx, gy, nx, ny = c.surf[i]
+                d = rng.uniform(0.3, 1.4)
+                self.swimmers.append([gx + nx * d + rng.uniform(-0.3, 0.3), gy + ny * d + rng.uniform(-0.3, 0.3),
+                                      rng.choice(PEOPLE_SKIN), i, rng.uniform(0, 6)])
+
+    def draw_people(self, view, now, ix, iy):
+        if not getattr(self, "people", None) and not getattr(self, "swimmers", None):
+            return
+        c = self.city
+        p = c.proj
+        depth = c.depth
+        W_, H_ = depth.shape
+        for gx, gy, dx, dy, spd, cloth, skin, _ in self.people:
+            sx, sy = p(gx, gy)
+            x, y = int(sx), int(sy)
+            if not (0 <= x < W_ and 2 <= y < H_) or depth[x, y - 2] > int(gx) + int(gy) + 1:
+                continue
+            step = int(now * 4 + gx * 7) % 2 if spd else 0      # a little gait
+            vx, vy = x - ix, y - iy
+            view.fill(shade(cloth, 0.7), (vx + step - 1 + 1, vy, 1, 1))    # legs
+            view.fill(cloth, (vx, vy - 2, 1, 2))                          # body
+            view.fill(skin, (vx, vy - 3, 1, 1))                           # head
+        wm = c.watermask
+        for gx, gy, skin, _, ph in self.swimmers:
+            sx, sy = p(gx, gy, WATER_Z)
+            x, y = int(sx), int(sy + math.sin(now * 2 + ph) * 0.5)
+            if not (0 <= x < W_ and 0 <= y < H_) or not wm[x, y] or depth[x, y] > int(gx) + int(gy) + 1:
+                continue
+            view.fill(skin, (x - ix, y - iy, 1, 1))
+            if (now * 1.5 + ph) % 3 < 0.4:                                # a splash
+                view.fill((220, 236, 248), (x - ix + 1, y - iy, 1, 1))
 
     def draw_surf(self, view, now, ix, iy):
         """Waves rolling in to the beach and foam at the waterline.  Each shore
@@ -3582,6 +3855,8 @@ class Saver:
 
         if len(c.surf):
             self.draw_surf(view, now, ix, iy)
+        self.draw_buoys(view, now, ix, iy)
+        self.draw_people(view, now, ix, iy)
 
         # boats
         for b in self.boats:
@@ -3753,6 +4028,7 @@ class Saver:
 
 def main():
     args = sys.argv[1:]
+    Saver.calm = "--calm" in args or load_settings().get("calm", False)
     if "--prerender" in args:
         pygame.init()
         pygame.display.set_mode((1, 1), pygame.HIDDEN)

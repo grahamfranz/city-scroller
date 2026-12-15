@@ -34,6 +34,16 @@ There are fireworks at local midnight on New Year's (local time comes from Open-
 time zone, with a longitude guess offline), on the 4th of July in US cities and on
 Bastille Day in France.
 
+Small details fill in where the map supports them: air-conditioning units and solar panels
+on flat roofs, neon signs on busy commercial streets (glowing at night, more of them in
+dense districts), swimming-area buoys off beaches and channel markers along ferry routes,
+and a sprinkling of people in plazas, parks and on beaches (fewer at night, in bad
+weather and in winter), with swimmers on summer days.
+
+For a quieter screen, the calm setting turns off people, birds and sky visitors:
+create `~/.config/city-scroller/settings.json` containing `{"calm": true}`
+(or pass `--calm`).
+
 On battery power the frame rate drops from 30 to 20 fps.
 
 ## Files
