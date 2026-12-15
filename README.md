@@ -4,18 +4,26 @@
 
 A screensaver that slowly pans across isometric pixel-art renderings of real cities.
 The maps come from OpenStreetMap: roads, rail, water, parks, and every building,
-with real heights where OSM has them.
+with real heights, and real facade and roof colours, where OSM has them.
+Road markings follow the local rules (yellow centre lines in the Americas, one-way
+streets marked as such), pedestrian streets are paved walkways without cars, and roads
+and railways that go underground end at a tunnel mouth: cars and trains drive in and
+come out of another one. Railway lines that end above ground get buffer stops.
+Ferries follow their real routes, and boats, cars and trains move along the real network.
 
 Each city is lit for its real time of day: the sun's position is worked out from the
 city's latitude/longitude and the current date and time, so you get daylight, a golden
 dusk, or night with lit windows, street lamps and car headlights.
 The season follows the date too (flipped for the southern hemisphere): blossom in spring,
 autumn colours, bare trees in winter, and snow in cities where winters are snowy.
-Birds and gulls cross the sky by day and steam rises from rooftops in winter.
+Birds and gulls cross the sky by day; in spring and autumn, V-formations migrate
+poleward or toward the equator. In winter, steam rises from rooftop stacks.
 The weather is the city's real current weather (clear, overcast, fog, drizzle, rain, snow,
 thunderstorms) from [Open-Meteo](https://open-meteo.com/) (free, no key; only the city's
 coordinates are sent, and results are cached for 30 minutes). Offline, it falls back to
 occasional random weather.
+
+On battery power the frame rate drops from 30 to 20 fps.
 
 ## Files
 - `fetch_cities.py`: downloads OSM data (Overpass API) for each city in `cities.txt` and
@@ -32,12 +40,19 @@ Needs Python 3 with pygame, numpy and Pillow.
 ./fetch_cities.py                          # fetch cities in cities.txt that aren't downloaded yet
 ./fetch_cities.py "Portland" 45.5190 -122.6780   # add one city by name + centre lat/lon
 ./fetch_cities.py --rebake                 # re-process cached OSM data after changing fetch_cities.py
+./fetch_cities.py --add-rail-tunnels       # add railway tunnels to raw data fetched by older versions
+./fetch_cities.py --check                  # per-city sanity numbers (buildings, coverage, tunnels...)
 ./cityscroller.py                          # windowed preview (N / Space = next city, Esc = quit)
 ./cityscroller.py --fullscreen --scale=3   # chunkier pixels
 ./cityscroller.py --prerender              # pre-render all cities (avoids a ~1 s pause on first show)
 ./cityscroller.py --snapshot out.png Amsterdam --sun=-12 --season=autumn --weather=rain
                                            # one frame to a PNG; --sun / --season / --weather force them
 ```
+Every bake compares each city with its previous bake and prints a `CHECK` line when a
+number swings by more than 15% (say, building coverage dropping from 65% to 23%), so a
+baking bug shows up before it reaches the screen. The baseline lives in
+`~/.local/share/city-scroller/metrics.json`.
+
 Then pick "City Scroller" in xfce4-screensaver-preferences, or:
 ```
 xfconf-query -c xfce4-screensaver -p /saver/themes/list -t string -s screensavers-city-scroller -a

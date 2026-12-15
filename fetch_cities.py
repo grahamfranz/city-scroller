@@ -9,6 +9,7 @@ Usage:
     fetch_cities.py --force         # refetch everything
     fetch_cities.py --rebake        # re-bake from cached raw OSM data (no network)
     fetch_cities.py --add-rail-tunnels   # add railway tunnels to older raw caches
+    fetch_cities.py --check         # show per-city sanity metrics (bakes warn on big swings)
     fetch_cities.py "Name" lat lon  # fetch a single extra city
 """
 import json
@@ -81,7 +82,7 @@ NAMED_COLORS = {
 def parse_color(v):
     if not v:
         return None
-    v = v.strip().lower().replace(" ", "").replace("_", "")
+    v = v.strip().lower().split(";")[0].replace(" ", "").replace("_", "").replace("-", "")
     m = re.fullmatch(r"#?([0-9a-f]{6})", v)
     if m:
         h = m.group(1)
@@ -89,8 +90,32 @@ def parse_color(v):
     m = re.fullmatch(r"#?([0-9a-f]{3})", v)
     if m:
         return [int(c * 2, 16) for c in m.group(1)]
-    c = NAMED_COLORS.get(v)
+    c = NAMED_COLORS.get(v) or EXTRA_COLORS.get(v)
+    if not c:
+        for pre, k in (("light", 0.35), ("dark", -0.35)):
+            base = v[len(pre):] if v.startswith(pre) else None
+            base = base and (NAMED_COLORS.get(base) or EXTRA_COLORS.get(base))
+            if base:
+                t = 255 if k > 0 else 0
+                c = tuple(int(x + (t - x) * abs(k)) for x in base)
+                break
     return list(c) if c else None
+
+
+EXTRA_COLORS = {   # CSS names and spellings seen in OSM that NAMED_COLORS lacks
+    "peru": (205, 133, 63), "wheat": (245, 222, 179), "firebrick": (178, 34, 34),
+    "darkkhaki": (189, 183, 107), "khaki": (240, 230, 140), "mediumaquamarine": (102, 205, 170),
+    "aquamarine": (127, 255, 212), "lightyellow": (255, 255, 224), "lightskyblue": (135, 206, 250),
+    "skyblue": (135, 206, 235), "salmon": (250, 128, 114), "sienna": (160, 82, 45),
+    "chocolate": (210, 105, 30), "sandybrown": (244, 164, 96), "burlywood": (222, 184, 135),
+    "rosybrown": (188, 143, 143), "indianred": (205, 92, 92), "terracotta": (204, 78, 52),
+    "brick": (156, 74, 54), "brickred": (156, 74, 54), "yellowbrown": (174, 134, 60),
+    "ivory": (255, 255, 240), "linen": (250, 240, 230), "slategray": (112, 128, 144),
+    "slategrey": (112, 128, 144), "steelblue": (70, 130, 180), "teal": (0, 128, 128),
+    "olive": (128, 128, 0), "navy": (0, 0, 128), "maroon": (128, 0, 0), "gold": (255, 215, 0),
+    "copper": (184, 115, 51), "sand": (194, 178, 128), "zwart": (0, 0, 0), "wit": (255, 255, 255),
+    "rood": (200, 40, 40), "grijs": (128, 128, 128), "bruin": (130, 80, 40),
+}
 
 
 def parse_num(v):
@@ -715,8 +740,71 @@ def bake(osm, bbox, lat):
             "portals": portals, "buffers": buffers}
 
 
+# ------------------------------------------------------------ sanity check ---
+METRICS = os.path.join(os.path.dirname(DATA_DIR), "metrics.json")
+CHECK_LIMIT = 0.15      # flag changes bigger than this (relative)
+
+
+def metrics(baked):
+    tiles, bids = np.asarray(baked["tiles"]), np.asarray(baked["bids"])
+    land = int(((tiles != WATER) & (tiles != POOL)).sum()) or 1
+    portals = baked.get("portals", [])
+    return {
+        "buildings": len(baked["buildings"]) - 1,
+        "building cover %": round(100 * float((bids > 0).sum()) / land, 1),
+        "water %": round(100 * float((tiles == WATER).sum()) / tiles.size, 1),
+        "road tiles": int((tiles == ROAD).sum()),
+        "rail tiles": int((tiles == RAIL).sum()),
+        "road tunnels": sum(1 for p in portals if p[4] == "road"),
+        "rail tunnels": sum(1 for p in portals if p[4] == "rail"),
+        "buffer stops": len(baked.get("buffers", [])),
+        "objects": len(baked["objects"]),
+    }
+
+
+def check(name, baked):
+    """Compare this bake with the last one and warn about big swings, so a
+    baking bug (like paving over Venice) shows up straight away."""
+    try:
+        with open(METRICS) as f:
+            store = json.load(f)
+    except (OSError, ValueError):
+        store = {}
+    new, old = metrics(baked), store.get(name)
+    warnings = []
+    if old:
+        for k, v in new.items():
+            o = old.get(k)
+            if o is None:
+                continue
+            small = 2 if "%" in k else 10          # ignore tiny absolute wobbles
+            if abs(v - o) > small and abs(v - o) > CHECK_LIMIT * max(abs(o), 1):
+                warnings.append(f"{k} {o} -> {v}")
+    if warnings:
+        print(f"    CHECK {name}: " + "; ".join(warnings), flush=True)
+    store[name] = new
+    with open(METRICS, "w") as f:
+        json.dump(store, f, indent=1)
+    return warnings
+
+
+def check_report():
+    """Print the stored metrics for every city."""
+    try:
+        with open(METRICS) as f:
+            store = json.load(f)
+    except (OSError, ValueError):
+        print("no metrics yet: run --rebake first")
+        return
+    keys = list(next(iter(store.values())).keys())
+    print(f"{'city':24s}" + "".join(f"{k[:12]:>13s}" for k in keys))
+    for name, m in sorted(store.items()):
+        print(f"{name[:24]:24s}" + "".join(f"{m.get(k, ''):>13}" for k in keys))
+
+
 # ------------------------------------------------------------------- save ---
 def save(fn, name, lat, lon, baked):
+    check(name, baked)
     out = {"format": FORMAT, "name": name, "lat": lat, "lon": lon, "grid": GRID}
     for k, v in baked.items():
         out[k] = v.tolist() if hasattr(v, "tolist") else v
@@ -825,7 +913,9 @@ if __name__ == "__main__":
     args = sys.argv[1:]
     force = "--force" in args
     args = [a for a in args if a != "--force"]
-    if "--add-rail-tunnels" in args:
+    if "--check" in args:
+        check_report()
+    elif "--add-rail-tunnels" in args:
         add_rail_tunnels()
     elif "--rebake" in args:
         rebake_all()

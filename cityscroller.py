@@ -40,7 +40,7 @@ import pygame  # noqa: E402
 
 DATA_DIR = os.path.expanduser("~/.local/share/city-scroller/cities")
 CACHE_DIR = os.path.expanduser("~/.cache/city-scroller")
-RENDER_VERSION = 23
+RENDER_VERSION = 24
 
 TW, TH = 32, 16          # tile diamond size in base pixels
 HW, HH = TW // 2, TH // 2
@@ -1044,8 +1044,8 @@ class CityRenderer:
                 lv = rng.choice((2, 3, 4))
         b["levels"] = lv
         b["px"] = level_px(lv)
-        wall = tuple(rec["wall"]) if rec and rec.get("wall") else None
-        roof = tuple(rec["roof"]) if rec and rec.get("roof") else None
+        wall = tame(rec["wall"]) if rec and rec.get("wall") else None
+        roof = tame(rec["roof"]) if rec and rec.get("roof") else None
         shape = (rec or {}).get("shape")
 
         if kind in ("church", "mosque", "temple"):
@@ -1896,6 +1896,41 @@ class City:
 def steam_pick(gx, gy):
     """Which vents/chimneys steam in winter (~10% of candidates: ~4% of buildings)."""
     return (int(gx * 37) + int(gy * 53)) % 10 < 1
+
+
+def tame(c, lo=46, hi=232):
+    """Mapped colours as the shading can show them: 'black' becomes dark glass or
+    stone rather than a hole, pure white stops short of glare, neon calms down."""
+    r, g, b = c[:3]
+    lum = 0.3 * r + 0.59 * g + 0.11 * b
+    grey = (lum, lum, lum)
+    r, g, b = [x + (gx - x) * 0.2 for x, gx in zip((r, g, b), grey)]     # a touch less saturated
+    if lum < lo:
+        k = (lo - lum) / max(1, 255 - lum)
+        r, g, b = r + (255 - r) * k, g + (255 - g) * k, b + (255 - b) * k + 4
+    elif lum > hi:
+        k = hi / lum
+        r, g, b = r * k, g * k, b * k
+    return (int(min(255, r)), int(min(255, g)), int(min(255, b)))
+
+
+def on_battery():
+    """True when running on battery (Linux sysfs; anything unknown counts as mains)."""
+    base = "/sys/class/power_supply"
+    try:
+        mains = []
+        for d in os.listdir(base):
+            try:
+                with open(os.path.join(base, d, "type")) as f:
+                    if f.read().strip() != "Mains":
+                        continue
+                with open(os.path.join(base, d, "online")) as f:
+                    mains.append(f.read().strip() == "1")
+            except OSError:
+                continue
+        return bool(mains) and not any(mains)
+    except OSError:
+        return False
 
 
 def stitch_routes(routes, join=0.6, min_len=12):
@@ -3137,7 +3172,10 @@ def main():
     saver = Saver(screen, scale, city_secs=120, speed=12)
     clock = pygame.time.Clock()
     last = time.monotonic()
+    fps, fps_t = 30, -1e9
     while True:
+        if last - fps_t > 30:        # re-check the power source now and then
+            fps, fps_t = (20 if on_battery() else 30), last
         for ev in pygame.event.get():
             if ev.type == pygame.QUIT or (ev.type == pygame.KEYDOWN and ev.key in (pygame.K_ESCAPE, pygame.K_q)):
                 return
@@ -3149,7 +3187,7 @@ def main():
         saver.update(dt)
         saver.draw(now)
         pygame.display.flip()
-        clock.tick(30)
+        clock.tick(fps)
 
 
 if __name__ == "__main__":
