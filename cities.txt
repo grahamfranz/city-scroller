@@ -15,3 +15,6 @@ Barcelona - Eixample, 41.3920, 2.1650
 Washington DC, 38.8920, -77.0300
 New Orleans, 29.9550, -90.0700
 Boston, 42.3580, -71.0580
+Oslo, 59.9130, 10.7450
+Dubai - Marina, 25.0800, 55.1450
+Saint-Emilion, 44.8930, -0.1560
