@@ -40,7 +40,7 @@ import pygame  # noqa: E402
 
 DATA_DIR = os.path.expanduser("~/.local/share/city-scroller/cities")
 CACHE_DIR = os.path.expanduser("~/.cache/city-scroller")
-RENDER_VERSION = 36
+RENDER_VERSION = 37
 
 TW, TH = 32, 16          # tile diamond size in base pixels
 HW, HH = TW // 2, TH // 2
@@ -507,7 +507,7 @@ class CityRenderer:
         self.palm_rng = random.Random(self.name + "palms")
         self.dry = cl.get("dry", 0) if self.season != "snow" else 0     # 1 parched, 2 desert
         self.emitters = []          # (gx, gy, z px, depth limit) of roof vents / chimneys
-        self.spaces = []            # parking spaces (sx, sy, tile x, tile y)
+        self.spaces = []            # parking spaces (sx, sy, gx, gy)
         self.life = {}              # what City puts on the map when it loads: cars, beach things
         self.surf = []              # (gx, gy, nx, ny) beach shoreline points facing open water
         self.road_lines = []
@@ -1655,7 +1655,7 @@ class CityRenderer:
                 self.line(s, line_c, (x + u, y + row[0]), (x + u, y + row[1]))
                 if k < 6:
                     sx, sy = self.p(x + u + 0.065, y + (row[0] + row[1]) / 2)
-                    self.spaces.append((int(sx), int(sy), x, y))
+                    self.spaces.append((int(sx), int(sy), x + u + 0.065, y + (row[0] + row[1]) / 2))
 
     def pitch_tile(self, s, x, y):
         a = self.auxv(x, y)
@@ -2578,18 +2578,26 @@ class CityRenderer:
         rng = random.Random(self.name + "cars")
         t = self.t
         n = self.n
-        near = {}                            # distance to the nearest building: those bays fill first
+        walls = {}                           # building tiles around each parking tile
         for x, y in ids:
-            near[(x, y)] = min((math.hypot(dx, dy) for dx in range(-7, 8) for dy in range(-7, 8)
-                                if 0 <= x + dx < n and 0 <= y + dy < n and t[y + dy][x + dx] in BUILDING), default=9)
+            walls[(x, y)] = [(x + dx, y + dy) for dx in range(-10, 11) for dy in range(-10, 11)
+                             if 0 <= x + dx < n and 0 <= y + dy < n and t[y + dy][x + dx] in BUILDING]
+        nearest = [99.0] * len(lots)
         bays = [[] for _ in lots]
-        for (sx, sy, x, y), c in zip(self.spaces, bare):
-            col, order = rng.randrange(len(CAR_COLORS)), near[(x, y)] * 0.9 + rng.random() * 7
+        for (sx, sy, gx, gy), c in zip(self.spaces, bare):
+            x, y = int(gx), int(gy)
+            # how far to walk: the closest bays go first, bar the odd driver who parks anywhere
+            walk = min((math.hypot(max(wx - gx, 0, gx - wx - 1), max(wy - gy, 0, gy - wy - 1))
+                        for wx, wy in walls[(x, y)]), default=11.0)
+            nearest[ids[(x, y)]] = min(nearest[ids[(x, y)]], walk)
+            order = walk + rng.random() * 1.6 if rng.random() > 0.06 else rng.random() * 11
+            col = rng.randrange(len(CAR_COLORS))
             # still the colour it was painted, and no road laid across it?
             seen = s.get_at((sx, sy))[:3] == c and max(abs(a - b) for a, b in zip(c, ASPHALT)) < 12
             bays[ids[(x, y)]].append((order, sx, sy, col if seen else -1))
-        self.life["lots"] = [[use, round(rng.uniform(0.6, 1.25), 2), [q[1:] for q in sorted(b)]]
-                             for use, b in zip(lots, bays)]
+        # (lots a long way from any building are the overflow: emptier)
+        self.life["lots"] = [[use, round(rng.uniform(0.6, 1.25) * max(0.15, math.exp(-d / 4)), 2),
+                              [q[1:] for q in sorted(b)]] for use, b, d in zip(lots, bays, nearest)]
         out = []
         for (kind, gx, gy, r, lim), c in zip(sunners, sand):
             sx, sy = self.spot(gx, gy)
