@@ -40,7 +40,7 @@ import pygame  # noqa: E402
 
 DATA_DIR = os.path.expanduser("~/.local/share/city-scroller/cities")
 CACHE_DIR = os.path.expanduser("~/.cache/city-scroller")
-RENDER_VERSION = 20
+RENDER_VERSION = 21
 
 TW, TH = 32, 16          # tile diamond size in base pixels
 HW, HH = TW // 2, TH // 2
@@ -1841,8 +1841,8 @@ class City:
 
 
 def steam_pick(gx, gy):
-    """Which vents/chimneys steam in winter (~20% of candidates)."""
-    return (int(gx * 37) + int(gy * 53)) % 10 < 2
+    """Which vents/chimneys steam in winter (~10% of candidates: ~4% of buildings)."""
+    return (int(gx * 37) + int(gy * 53)) % 10 < 1
 
 
 def stitch_routes(routes, join=0.6, min_len=12):
