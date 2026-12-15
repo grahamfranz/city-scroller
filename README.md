@@ -22,6 +22,7 @@ Orchards, vineyards and rice are drawn as such where tagged (rice is also assume
 unlabelled farmland in wet, warm monsoon Asia). Five years of climate records decide
 which places are desert or parched, and the ground turns white when there is really snow
 lying there now (or, offline, when the month is normally freezing).
+Palms grow where winters are warm: mostly in hot deserts and along tropical beaches.
 
 Private places: list them in `~/.config/city-scroller/cities.txt` (same format as
 `cities.txt`) and run `./fetch_cities.py`. That file and the map data stay outside the repo.

@@ -40,7 +40,7 @@ import pygame  # noqa: E402
 
 DATA_DIR = os.path.expanduser("~/.local/share/city-scroller/cities")
 CACHE_DIR = os.path.expanduser("~/.cache/city-scroller")
-RENDER_VERSION = 33
+RENDER_VERSION = 34
 
 TW, TH = 32, 16          # tile diamond size in base pixels
 HW, HH = TW // 2, TH // 2
@@ -424,6 +424,10 @@ class CityRenderer:
         self.season = data.get("_season", "summer")
         cl = data.get("climate") or {}
         self.hot = abs(data.get("lat", 45)) < 31 or bool(cl) and min(cl["t"]) >= 15
+        low = min(cl["t"]) if cl else 0               # coldest month decides about palms
+        self.palms = (0.8 if cl.get("dry") == 2 and low >= 8 else 0.4 if low >= 18 else
+                      0.15 if low >= 15 else 0.06 if low >= 11 else 0.0)
+        self.palm_rng = random.Random(self.name + "palms")
         self.dry = cl.get("dry", 0) if self.season != "snow" else 0     # 1 parched, 2 desert
         self.emitters = []          # (gx, gy, z px, depth limit) of roof vents / chimneys
         self.surf = []              # (gx, gy, nx, ny) beach shoreline points facing open water
@@ -520,7 +524,42 @@ class CityRenderer:
             ch[green] = (ch[green] * (1 - f) + col[i] * f).astype(np.uint8)
         del px
 
-    def tree(self, s, sx, sy, big=1.0, dark=False):
+    def palm_chance(self, x, y):
+        """Share of palms among the trees of a tile: by climate, more by a beach."""
+        if not self.palms:
+            return 0.0
+        t = self.tile(x, y)
+        if t == FARM and self.dry != 2:
+            return 0.0
+        if t == FOREST:
+            return self.palms * 0.15
+        if self.palms >= 0.15 and any(self.tile(x + dx, y + dy) == BEACH
+                                      for dx in range(-3, 4) for dy in range(-3, 4)):
+            return 0.85
+        return self.palms
+
+    def palm(self, s, sx, sy, big=1.0):
+        """A slightly leaning trunk with drooping fronds."""
+        rng = self.palm_rng
+        sx, sy = int(sx), int(sy)
+        h = int(8 * big + rng.random() * 4)
+        lean = rng.choice((-2, -1, 0, 1, 2))
+        tx, ty = sx + lean, sy - h
+        pygame.draw.line(s, (112, 86, 56), (sx, sy), (sx + lean // 2, sy - h // 2))
+        pygame.draw.line(s, (138, 108, 72), (sx + lean // 2, sy - h // 2), (tx, ty))
+        leaf = mix((46, 122, 50), (92, 140, 48), rng.random() * 0.6)
+        dark, lite = shade(leaf, 0.62), shade(leaf, 1.3)
+        for dx, up, down in ((-5, -1, 2), (5, -1, 2), (-4, -3, -2), (4, -3, -2), (-3, 1, 4), (3, 1, 4)):
+            c = dark if down > 3 else lite if down < 0 else leaf
+            mid = (tx + dx // 2 if dx > 0 else tx - (-dx) // 2, ty + up)
+            pygame.draw.line(s, c, (tx, ty), mid)
+            pygame.draw.line(s, c, mid, (tx + dx, ty + down))
+        pygame.draw.line(s, leaf, (tx, ty), (tx, ty - 3))
+        s.set_at((tx, ty), dark)
+
+    def tree(self, s, sx, sy, big=1.0, dark=False, tile=None):
+        if tile and self.palms and self.palm_rng.random() < self.palm_chance(*tile):
+            return self.palm(s, sx, sy, big)
         rng = self.rng
         r = int(3 * big + rng.random() * 1.5)
         sx, sy = int(sx), int(sy)
@@ -2331,7 +2370,7 @@ class CityRenderer:
         rng = self.rng
         if kind == "tree":
             sx, sy = p(gx, gy)
-            self.tree(s, sx, sy, 0.85)
+            self.tree(s, sx, sy, 0.85, tile=(int(gx), int(gy)))
             return
         if kind == "fountain":
             sx, sy = p(gx, gy)
@@ -2525,15 +2564,15 @@ class CityRenderer:
                 elif t == PARK:
                     for _ in range(rng.choice((0, 1, 1, 2))):
                         sx, sy = self.p(x + rng.uniform(0.2, 0.8), y + rng.uniform(0.2, 0.8))
-                        self.tree(s, sx, sy)
+                        self.tree(s, sx, sy, tile=(x, y))
                 elif t == FOREST:
                     for u, v in ((0.25, 0.3), (0.7, 0.3), (0.3, 0.75), (0.75, 0.72), (0.5, 0.5)):
                         if rng.random() < 0.8:
                             sx, sy = self.p(x + u + rng.uniform(-.08, .08), y + v + rng.uniform(-.08, .08))
-                            self.tree(s, sx, sy, 1.1, dark=True)
+                            self.tree(s, sx, sy, 1.1, dark=True, tile=(x, y))
                 elif t in (LU_RES, CEMETERY) and rng.random() < 0.25:
                     sx, sy = self.p(x + rng.uniform(0.3, 0.7), y + rng.uniform(0.3, 0.7))
-                    self.tree(s, sx, sy, 0.8)
+                    self.tree(s, sx, sy, 0.8, tile=(x, y))
                 for o in per_tile.get((x, y), ()):
                     self.draw_object(s, depth, o, x, y)
         return s, depth
