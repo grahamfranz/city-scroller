@@ -8,6 +8,7 @@ Usage:
     fetch_cities.py                 # fetch every city in cities.txt that isn't cached yet
     fetch_cities.py --force         # refetch everything
     fetch_cities.py --rebake        # re-bake from cached raw OSM data (no network)
+    fetch_cities.py --add-rail-tunnels   # add railway tunnels to older raw caches
     fetch_cities.py "Name" lat lon  # fetch a single extra city
 """
 import json
@@ -116,7 +117,7 @@ def overpass_query(lat, lon, half_m):
   relation["building"]({bbox});
   way["building:part"]({bbox});
   way["highway"]({bbox});
-  way["railway"~"^(rail|light_rail|subway|tram|narrow_gauge)$"]["tunnel"!="yes"]({bbox});
+  way["railway"~"^(rail|light_rail|subway|tram|narrow_gauge)$"]({bbox});
   way["natural"~"^(water|wood|beach|sand|scrub|grassland|heath|wetland|tree_row|coastline)$"]({bbox});
   relation["natural"~"^(water|wood|beach)$"]({bbox});
   way["waterway"~"^(river|riverbank|canal|dock)$"]({bbox});
@@ -516,15 +517,63 @@ def bake(osm, bbox, lat):
     road_lines = []
     road_meta = []      # per road line: [oneway 0/1, lanes 0 = unknown]
     rail_lines = []
+    RAILS = ("rail", "light_rail", "subway", "tram", "narrow_gauge")
+
+    def road_class(tags):
+        hw = tags.get("highway")
+        if tags.get("area") == "yes":
+            return None
+        if hw in ROAD_CLASS:
+            return ROAD_CLASS[hw]
+        if hw == "service" and tags.get("service") == "alley":
+            return 1          # narrow city alleys (Tokyo is full of them)
+        return None
+
+    def underground(tags):
+        return tags.get("tunnel") in ("yes", "building_passage") or tags.get("layer", "0").startswith("-")
+
+    # where do visible lines end?  at a tunnel (draw a portal), or nowhere (rail: buffer stop)
+    pkey = lambda p: (round(p["lat"], 7), round(p["lon"], 7))
+    vis_cnt = {"road": {}, "rail": {}}
+    tun_pts = {"road": set(), "rail": set()}
+    for tags, rings, _h, geoms in ways:
+        if road_class(tags):
+            k, under = "road", underground(tags)
+        elif tags.get("railway") in RAILS and "highway" not in tags:
+            k, under = "rail", tags.get("tunnel") == "yes"
+        else:
+            continue
+        for g in geoms:
+            for p in g:
+                if under:
+                    tun_pts[k].add(pkey(p))
+                else:
+                    vis_cnt[k][pkey(p)] = vis_cnt[k].get(pkey(p), 0) + 1
+    portals, buffers = [], []
+
+    def line_ends(k, g, rc):
+        if len(g) < 2:
+            return
+        for end, nb in ((g[0], g[1]), (g[-1], g[-2])):
+            if vis_cnt[k].get(pkey(end), 0) != 1:
+                continue            # joins another visible line
+            (ex, ey), (bx, by) = tproj(end), tproj(nb)
+            if not (0.5 < ex < GRID - 0.5 and 0.5 < ey < GRID - 0.5):
+                continue            # runs off the map
+            L = math.hypot(ex - bx, ey - by) or 1
+            rec = [round(ex, 2), round(ey, 2), round((ex - bx) / L, 3), round((ey - by) / L, 3)]
+            if pkey(end) in tun_pts[k]:
+                portals.append(rec + [k, rc])
+            elif k == "rail":
+                buffers.append(rec)
+
     for tags, rings, _h, geoms in ways:
         hw = tags.get("highway")
-        if hw not in ROAD_CLASS or tags.get("area") == "yes":
+        rc = road_class(tags)
+        if not rc or underground(tags):
             continue
-        if tags.get("tunnel") in ("yes", "building_passage") or tags.get("layer", "0").startswith("-"):
-            continue
-        if hw == "service" and tags.get("service") in ("parking_aisle", "driveway", "drive-through", "alley"):
-            continue
-        rc = ROAD_CLASS[hw]
+        for g in geoms:
+            line_ends("road", g, rc)
         br = tags.get("bridge") not in (None, "no")
         oneway = int(tags.get("oneway") in ("yes", "1", "true", "-1") or
                      tags.get("junction") in ("roundabout", "circular") or
@@ -550,10 +599,11 @@ def bake(osm, bbox, lat):
         aux[y, x] = rc | (BRIDGE_FLAG if bridge else 0)
         bids[y, x] = 0
     for tags, rings, _h, geoms in ways:
-        if not tags.get("railway") or tags.get("tunnel") == "yes":
+        if tags.get("railway") not in RAILS or "highway" in tags or tags.get("tunnel") == "yes":
             continue
         br = tags.get("bridge") not in (None, "no")
         for g in geoms:
+            line_ends("rail", g, 0)
             pts = [tproj(p) for p in g]
             if len(pts) > 1:
                 rail_lines.append([[round(a, 2), round(b, 2)] for a, b in pts])
@@ -565,6 +615,19 @@ def bake(osm, bbox, lat):
                     continue
                 grid[y, x] = RAIL
                 aux[y, x] = BRIDGE_FLAG if (br and base in (WATER, POOL, PIER)) else 0
+                bids[y, x] = 0
+
+    # pedestrian streets: carve a paved walkway through (like roads, but no cars),
+    # so streets visibly continue into pedestrian zones
+    for tags, rings, _h, geoms in ways:
+        if tags.get("highway") != "pedestrian" or tags.get("area") == "yes" or underground(tags):
+            continue
+        for g in geoms:
+            for (x, y) in line_tiles([tproj(p) for p in g]):
+                if grid[y, x] in (ROAD, RAIL, WATER, POOL, PIER):
+                    continue
+                grid[y, x] = PLAZA
+                aux[y, x] = 0
                 bids[y, x] = 0
 
     # ---------------------------------------------------------- objects
@@ -643,7 +706,8 @@ def bake(osm, bbox, lat):
                 heights[y, x] = int(min(255, round(blist[b]["lv"])))
     return {"tiles": grid, "aux": aux, "heights": heights, "bids": new_bids,
             "buildings": blist, "objects": objects, "ferries": ferries,
-            "roads": road_lines, "road_meta": road_meta, "rails": rail_lines}
+            "roads": road_lines, "road_meta": road_meta, "rails": rail_lines,
+            "portals": portals, "buffers": buffers}
 
 
 # ------------------------------------------------------------------- save ---
@@ -690,6 +754,42 @@ def fetch_city(name, lat, lon, force=False):
     return True
 
 
+def add_rail_tunnels():
+    """Older raw caches were fetched without railway tunnels; fetch just those
+    (a small query per city) and merge them into the cache."""
+    for raw in sorted(os.listdir(RAW_DIR)):
+        path = os.path.join(RAW_DIR, raw)
+        with open(path) as f:
+            r = json.load(f)
+        if r.get("rail_tunnels"):
+            continue
+        s, w, n, e = r["bbox"]
+        q = f"""[out:json][timeout:90];
+way["railway"~"^(rail|light_rail|subway|tram|narrow_gauge)$"]["tunnel"="yes"]({s},{w},{n},{e});
+out geom qt;"""
+        for attempt in range(5):
+            try:
+                body = urllib.parse.urlencode({"data": q}).encode()
+                req = urllib.request.Request(OVERPASS, data=body, headers={"User-Agent": UA})
+                with urllib.request.urlopen(req, timeout=120) as resp:
+                    extra = json.load(resp).get("elements", [])
+                break
+            except Exception as ex:
+                print(f"    {raw}: error ({ex}); retrying", flush=True)
+                time.sleep(20 * (attempt + 1))
+        else:
+            print(f"    {raw}: giving up")
+            continue
+        have = {(el["type"], el["id"]) for el in r["osm"]["elements"]}
+        new = [el for el in extra if (el["type"], el["id"]) not in have]
+        r["osm"]["elements"] += new
+        r["rail_tunnels"] = True
+        with open(path, "w") as f:
+            json.dump(r, f)
+        print(f"  {raw}: +{len(new)} rail tunnel ways", flush=True)
+        time.sleep(3)
+
+
 def rebake_all():
     """Re-run the baking step from cached raw OSM data (no network)."""
     for raw in sorted(os.listdir(RAW_DIR)):
@@ -720,7 +820,9 @@ if __name__ == "__main__":
     args = sys.argv[1:]
     force = "--force" in args
     args = [a for a in args if a != "--force"]
-    if "--rebake" in args:
+    if "--add-rail-tunnels" in args:
+        add_rail_tunnels()
+    elif "--rebake" in args:
         rebake_all()
     elif len(args) == 3:
         fetch_city(args[0], float(args[1]), float(args[2]), force=True)

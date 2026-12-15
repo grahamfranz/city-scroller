@@ -40,7 +40,7 @@ import pygame  # noqa: E402
 
 DATA_DIR = os.path.expanduser("~/.local/share/city-scroller/cities")
 CACHE_DIR = os.path.expanduser("~/.cache/city-scroller")
-RENDER_VERSION = 18
+RENDER_VERSION = 19
 
 TW, TH = 32, 16          # tile diamond size in base pixels
 HW, HH = TW // 2, TH // 2
@@ -203,6 +203,7 @@ class CityRenderer:
         self.objects = data.get("objects", [])
         self.p = Proj(self.n)
         self.rng = random.Random(self.name)
+        self.data = data
         self.season = data.get("_season", "summer")
         self.emitters = []          # (gx, gy, z px, depth limit) of roof vents / chimneys
         self.road_lines = []
@@ -1426,8 +1427,75 @@ class CityRenderer:
         s.fill((50, 50, 50), (sx - 2, sy - hh - 1, 4, 2))
 
     # ============================================================== objects
+    def oriented_box(self, s, e, u, hw, t, h, side, top):
+        """A slab standing across a line: centred on e, half-width hw across the
+        direction u, thickness t along u, h px tall.  Returns the near face corners."""
+        p = self.p
+        ex, ey = e
+        ux, uy = u
+        nx, ny = -uy, ux
+        A = (ex + nx * hw, ey + ny * hw)
+        B = (ex - nx * hw, ey - ny * hw)
+        C = (B[0] + ux * t, B[1] + uy * t)
+        D = (A[0] + ux * t, A[1] + uy * t)
+        ring = [A, B, C, D]
+        for i in range(4):
+            a, b = ring[i], ring[(i + 1) % 4]
+            # outward normal of edge a->b; faces turned toward the viewer (+x/+y) are visible
+            mx, my = (a[0] + b[0]) / 2 - (ex + ux * t / 2), (a[1] + b[1]) / 2 - (ey + uy * t / 2)
+            if mx + my > 0:
+                shadef = 0.8 if mx > my else 1.0
+                self.quad(s, [p(*a), p(*b), p(b[0], b[1], h), p(a[0], a[1], h)], shade(side, shadef))
+        self.quad(s, [p(q[0], q[1], h) for q in ring], top)
+        return A, B
+
+    def draw_portal(self, s, depth, kind, rec):
+        """Tunnel mouth (concrete headwall with a dark opening) or a rail buffer stop."""
+        ex, ey, dx, dy = rec[:4]
+        if kind == "portal":
+            hw = (ROAD_W[rec[5]] + 0.16) if rec[4] == "road" else 0.24
+        else:
+            hw = 0.16
+        sx, sy = self.p(ex, ey)
+        left, top = int(sx) - 40, int(sy) - 40
+
+        def draw(tmp):
+            p = self.p
+            if kind == "buffer":
+                self.oriented_box(tmp, (ex, ey), (dx, dy), hw, 0.08, 4, (196, 44, 40), (230, 230, 226))
+                return
+            h = 9 if rec[4] == "road" and rec[5] >= 2 else 7
+            A, B = self.oriented_box(tmp, (ex, ey), (dx, dy), hw + 0.06, 0.14, h,
+                                     (150, 146, 138), (176, 172, 164))
+            if -(dx + dy) > 0:      # the opening faces the viewer: draw it dark
+                ix, iy = -dy * (hw - 0.04), dx * (hw - 0.04)
+                a, b = (ex + ix, ey + iy), (ex - ix, ey - iy)
+                self.quad(tmp, [p(*a), p(*b), p(b[0], b[1], h - 3), p(a[0], a[1], h - 3)], (16, 16, 20))
+
+        self.stamp(s, depth, left, top, 80, 80, int(ex) + int(ey) + 1, draw)
+
+    def portal_ramps(self, s):
+        """The road/track darkens as it dips into each tunnel mouth."""
+        p = self.p
+        dark = (16, 16, 20)
+        for rec in self.data.get("portals", ()):
+            ex, ey, dx, dy, k, rc = rec
+            hw = ROAD_W[rc] if k == "road" else 0.16
+            base = (ASPHALT_HW if rc == 3 else ASPHALT) if k == "road" else GRAVEL
+            nx, ny = -dy, dx
+            for i in range(6):
+                a0, a1 = 0.7 - i * 0.12, 0.7 - (i + 1) * 0.12
+                c = mix(base, dark, (i + 1) / 6)
+                q = [(ex - dx * a0 + nx * hw, ey - dy * a0 + ny * hw),
+                     (ex - dx * a0 - nx * hw, ey - dy * a0 - ny * hw),
+                     (ex - dx * a1 - nx * hw, ey - dy * a1 - ny * hw),
+                     (ex - dx * a1 + nx * hw, ey - dy * a1 + ny * hw)]
+                self.quad(s, [p(*v) for v in q], c)
+
     def draw_object(self, s, depth, o, ox, oy):
         kind, gx, gy, hm = o
+        if kind in ("portal", "buffer"):
+            return self.draw_portal(s, depth, kind, hm)
         p = self.p
         rng = self.rng
         if kind == "tree":
@@ -1548,6 +1616,7 @@ class CityRenderer:
         if self.road_lines or self.rail_lines:
             self.draw_network(s)
             self.restore_bridges(s)
+            self.portal_ramps(s)
         self.season_ground(s)
 
         # objects per tile
@@ -1565,6 +1634,9 @@ class CityRenderer:
                 tree_count[key] = tree_count.get(key, 0) + 1
                 o = ["tree", pos[0], pos[1], 0]
             per_tile.setdefault((int(o[1]), int(o[2])), []).append(o)
+        for kind in ("portal", "buffer"):
+            for rec in self.data.get(kind + "s", ()):
+                per_tile.setdefault((int(rec[0]), int(rec[1])), []).append([kind, rec[0], rec[1], rec])
         for v in per_tile.values():
             v.sort(key=lambda o: o[1] + o[2])
 
@@ -1673,7 +1745,7 @@ class City:
         self.rails = {(x, y) for y in range(n) for x in range(n) if self.tiles[y][x] == RAIL}
         self.open_water = [(x, y) for (x, y) in self.water
                            if all(self.is_water(x + dx, y + dy) for dx in (-2, 0, 2) for dy in (-2, 0, 2))]
-        self.ferries = self.data.get("ferries", [])
+        self.ferries = stitch_routes(self.data.get("ferries", []))
         self.water_set = set(self.water)
         import numpy as np
         pts = [self.proj(x + 0.5, y + 0.5, WATER_Z) for x, y in self.water]
@@ -1688,6 +1760,16 @@ class City:
         self.rail_graph = build_graph([pc for pts in self.data.get("rails") or []
                                        for pc in clip_polyline(pts, n)])
         self.left_hand = left_hand_traffic(self.data["lat"], self.data["lon"])
+        # graph nodes at tunnel mouths: movers that drive in come out of another one
+        self.portal_nodes = {}
+        for k, graph in (("road", self.road_graph), ("rail", self.rail_graph)):
+            idx = {q: i for i, q in enumerate(graph[0])}
+            found = []
+            for rec in self.data.get("portals", ()):
+                i = idx.get((round(rec[0], 2), round(rec[1], 2)))
+                if rec[4] == k and i is not None and len(graph[1][i]) == 1:
+                    found.append(i)
+            self.portal_nodes[k] = found
 
     @property
     def lights(self):
@@ -1747,6 +1829,37 @@ class City:
     def bridge(self, x, y):
         return (x, y) in self.roads and self.aux[y][x] & BRIDGE_FLAG or \
             (x, y) in self.rails and self.aux[y][x] & BRIDGE_FLAG
+
+
+def stitch_routes(routes, join=0.6, min_len=12):
+    """OSM ferry routes come in pieces; join pieces whose ends meet and drop
+    stubs too short for a ferry to visibly travel (they'd just blink)."""
+    segs = [[tuple(p) for p in r] for r in routes if len(r) > 1]
+    close = lambda a, b: math.hypot(a[0] - b[0], a[1] - b[1]) < join
+    out = []
+    while segs:
+        r = segs.pop()
+        grown = True
+        while grown:
+            grown = False
+            for i, q in enumerate(segs):
+                if close(r[-1], q[0]):
+                    r = r + q[1:]
+                elif close(r[-1], q[-1]):
+                    r = r + q[::-1][1:]
+                elif close(r[0], q[-1]):
+                    r = q[:-1] + r
+                elif close(r[0], q[0]):
+                    r = q[::-1][:-1] + r
+                else:
+                    continue
+                segs.pop(i)
+                grown = True
+                break
+        if sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(r, r[1:])) >= min_len:
+            out.append([list(p) for p in r])
+    out.sort(key=lambda r: -len(r))
+    return out
 
 
 def build_graph(lines):
@@ -1923,6 +2036,8 @@ class GraphMover:
         self.b = rng.choice(self.adj[self.a])
         self.t = rng.random() * self.seg_len()
         self.g = self.nodes[self.a]
+        self.portals = city.portal_nodes.get("road" if graph is city.road_graph else "rail", [])
+        self.portal_set = set(self.portals)
 
     def seg_len(self):
         (ax, ay), (bx, by) = self.nodes[self.a], self.nodes[self.b]
@@ -1946,9 +2061,19 @@ class GraphMover:
         L = self.seg_len()
         while self.t >= L:
             self.t -= L
-            nxt = self.choose(self.b, self.a)
-            self.a, self.b = self.b, nxt
+            if self.b in self.portal_set and len(self.portals) > 1:
+                # into the tunnel... and out of another one
+                q = self.rng.choice([o for o in self.portals if o != self.b])
+                self.a, self.b = q, self.adj[q][0]
+                self.t = 0
+                self.through_tunnel()
+            else:
+                nxt = self.choose(self.b, self.a)
+                self.a, self.b = self.b, nxt
             L = self.seg_len()
+
+    def through_tunnel(self):
+        pass
 
     def pos(self, lane=None):
         (ax, ay), (bx, by) = self.nodes[self.a], self.nodes[self.b]
@@ -1972,6 +2097,9 @@ class GraphTrain(GraphMover):
         self.trail = []
         self.cars = rng.randint(3, 6)
         self.color = rng.choice(((200, 200, 205), (210, 60, 50), (60, 110, 180), (230, 190, 60)))
+
+    def through_tunnel(self):
+        self.trail = []          # emerge from the far portal, not stretched across the map
 
     def update(self, dt):
         super().update(dt)
@@ -2034,6 +2162,9 @@ class Train(Mover):
         self.cars = rng.randint(3, 6)
         self.color = rng.choice(((200, 200, 205), (210, 60, 50), (60, 110, 180), (230, 190, 60)))
 
+    def through_tunnel(self):
+        self.trail = []          # emerge from the far portal, not stretched across the map
+
     def update(self, dt):
         super().update(dt)
         (sx, sy), _ = self.pos(0)
@@ -2079,6 +2210,18 @@ class Boat:
             else:
                 self.kind = "speed"
         self.others = ()
+        self.turn_to, self.wait, self.patience = None, 0.0, 2.0
+        if route:
+            segs = [math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(route, route[1:])]
+            self.cum = [0.0]
+            for L in segs:
+                self.cum.append(self.cum[-1] + L)
+
+    def docked(self):
+        """A ferry near either end of its route is at the terminal (hidden)."""
+        a, b = self.route[self.i], self.route[self.i + 1]
+        d = self.cum[self.i] + self.t * math.hypot(b[0] - a[0], b[1] - a[1])
+        return min(d, self.cum[-1] - d) < BOAT_SHAPE["ferry"][0] / 2 + 0.4
 
     def fits(self, gx, gy, heading, margin=0.45):
         """True if the hull (plus a margin) lies entirely over open water."""
@@ -2133,14 +2276,31 @@ class Boat:
         else:
             nx = self.gx + math.cos(self.heading) * self.speed * dt
             ny = self.gy + math.sin(self.heading) * self.speed * dt
-            if self.fits(nx, ny, self.heading) and not self.blocked(nx, ny):
+            if self.turn_to is not None:          # turning smoothly toward a new course
+                d = (self.turn_to - self.heading + math.pi) % (2 * math.pi) - math.pi
+                step = 1.2 * dt
+                if abs(d) <= step:
+                    self.heading, self.turn_to = self.turn_to, None
+                else:
+                    self.heading += math.copysign(step, d)
+                return
+            ahead_clear = self.fits(nx, ny, self.heading)
+            if ahead_clear and not self.blocked(nx, ny):
                 self.gx, self.gy = nx, ny
-            else:   # turn in place, but only to a heading where the hull still fits
-                for _ in range(12):
-                    h = self.heading + self.rng.uniform(0.6, 5.7)
-                    if self.fits(self.gx, self.gy, h):
-                        self.heading = h
-                        break
+                self.wait = 0
+                return
+            if ahead_clear:                        # another boat in the way: wait a bit
+                self.wait += dt
+                if self.wait < self.patience:
+                    return
+            self.wait = 0
+            self.patience = self.rng.uniform(1.5, 3.5)
+            # pick one new course (where the hull fits) and turn toward it
+            for _ in range(16):
+                h = self.heading + self.rng.uniform(0.8, 5.5)
+                if self.fits(self.gx, self.gy, h):
+                    self.turn_to = h
+                    break
 
     def gpos(self):
         if self.route:
@@ -2234,8 +2394,20 @@ class Flock:
     def spawn(self):
         sv, rng = self.saver, self.rng
         cx, cy = sv.cam[0] + sv.vw / 2, sv.cam[1] + sv.vh / 2
-        a = rng.uniform(0, 2 * math.pi)
-        self.ux, self.uy = math.cos(a), math.sin(a)
+        city = sv.city
+        poleward = 1 if city.data["lat"] >= 0 else -1      # +1: north is the pole
+        migrate = {"spring": poleward, "autumn": -poleward}.get(city.season)
+        vee = migrate is not None and rng.random() < 0.7
+        if vee:
+            # migrating V: north in spring, south in autumn (flipped south of the
+            # equator), give or take a little.  Map north (-y) is up-right on screen.
+            gdx, gdy = rng.uniform(-0.35, 0.35), -migrate
+            ux, uy = (gdx - gdy) * 2, (gdx + gdy)          # grid -> screen (32x16 tiles)
+            L = math.hypot(ux, uy)
+            self.ux, self.uy = ux / L, uy / L
+        else:
+            a = rng.uniform(0, 2 * math.pi)
+            self.ux, self.uy = math.cos(a), math.sin(a)
         reach = math.hypot(sv.vw, sv.vh) / 2 + 40
         side = rng.uniform(-0.35, 0.35) * reach
         self.x = cx - self.ux * reach - self.uy * side
@@ -2244,8 +2416,10 @@ class Flock:
         self.speed = rng.uniform(22, 36)
         gull = sv.city.open_water and rng.random() < 0.6
         self.color = (238, 238, 234) if gull else (44, 44, 50)
-        n = rng.randint(3, 11)
-        vee = rng.random() < 0.6
+        n = rng.randint(5, 13) if vee else rng.randint(2, 6)
+        if vee:
+            gull = False         # gulls don't fly in V's
+            self.color = (44, 44, 50)
         self.birds = []
         for i in range(n):
             if vee:
@@ -2448,7 +2622,7 @@ class Saver:
         kind, amount = w
         self.weather, self.wx_amount = kind, amount
         rng = self.rng
-        n = {"rain": 300, "storm": 300, "snow": 650}.get(kind, 0)
+        n = {"rain": 300, "storm": 300, "snow": 360}.get(kind, 0)
         n = int(n * amount)
         # precipitation particles in view space: (x, y phase, speed factor)
         self.drops = [(rng.uniform(-60, self.vw + 20), rng.uniform(0, 1), rng.uniform(0.75, 1.25))
@@ -2483,7 +2657,7 @@ class Saver:
             for x0, ph, k in self.drops:
                 y = (ph * span + now * 26 * k) % span - 10
                 x = x0 + math.sin(now * 0.9 * k + ph * 20) * 6 + y * 0.12
-                if k > 1.0:          # nearer flakes: bigger, brighter, with a soft grey edge
+                if k > 1.17:         # a few nearer flakes: bigger, brighter, with a soft grey edge
                     view.fill(dim, (int(x) - 1, int(y), 4, 2))
                     view.fill(dim, (int(x), int(y) - 1, 2, 4))
                     view.fill(bright, (int(x), int(y), 2, 2))
@@ -2642,8 +2816,8 @@ class Saver:
         for b in self.boats:
             gx, gy, hx, hy = b.gpos()
             if b.route:
-                if not b.fits(gx, gy, math.atan2(hy, hx), margin=0.05):
-                    continue          # at the terminal: hull would overlap the quay
+                if b.docked():
+                    continue          # at the terminal
             elif not self.city.is_water(int(gx), int(gy)):
                 continue
             sx, sy = p(gx, gy, WATER_Z)
