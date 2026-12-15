@@ -40,7 +40,7 @@ import pygame  # noqa: E402
 
 DATA_DIR = os.path.expanduser("~/.local/share/city-scroller/cities")
 CACHE_DIR = os.path.expanduser("~/.cache/city-scroller")
-RENDER_VERSION = 22
+RENDER_VERSION = 23
 
 TW, TH = 32, 16          # tile diamond size in base pixels
 HW, HH = TW // 2, TH // 2
@@ -1460,58 +1460,91 @@ class CityRenderer:
         self.quad(s, [p(q[0], q[1], h) for q in ring], top)
         return A, B
 
+    def portal_groups(self):
+        """Merge side-by-side tunnel mouths (parallel tracks, twin road tubes)
+        into one wide portal: [ex, ey, dx, dy, kind, rc, half_width]."""
+        if getattr(self, "_pgroups", None) is not None:
+            return self._pgroups
+        groups = []
+        for rec in self.data.get("portals", ()):
+            ex, ey, dx, dy, k, rc = rec
+            w = (ROAD_W[rc] + 0.05) if k == "road" else 0.2
+            for g in groups:
+                if g["k"] != k or g["dx"] * dx + g["dy"] * dy < 0.85:
+                    continue
+                cx, cy = g["sx"] / g["n"], g["sy"] / g["n"]
+                along = (ex - cx) * dx + (ey - cy) * dy
+                across = abs(-(ex - cx) * dy + (ey - cy) * dx)
+                if abs(along) < 0.8 and across < g["hw"] + w + 0.5:
+                    g["pts"].append((ex, ey, w))
+                    g["sx"] += ex; g["sy"] += ey; g["n"] += 1
+                    g["rc"] = max(g["rc"], rc)
+                    cx, cy = g["sx"] / g["n"], g["sy"] / g["n"]
+                    g["hw"] = max(abs(-(px - cx) * g["dy"] + (py - cy) * g["dx"]) + pw
+                                  for px, py, pw in g["pts"])
+                    break
+            else:
+                groups.append({"k": k, "dx": dx, "dy": dy, "rc": rc, "pts": [(ex, ey, w)],
+                               "sx": ex, "sy": ey, "n": 1, "hw": w})
+        self._pgroups = [[g["sx"] / g["n"], g["sy"] / g["n"], g["dx"], g["dy"], g["k"], g["rc"], g["hw"]]
+                         for g in groups]
+        return self._pgroups
+
     def draw_portal(self, s, depth, kind, rec):
-        """Tunnel mouth (concrete headwall with a dark opening) or a rail buffer stop."""
+        """Tunnel mouth: a cutting (low parapets, the way dropping into the dark,
+        the opening below street level), or a rail buffer stop."""
+        p = self.p
         ex, ey, dx, dy = rec[:4]
-        if kind == "portal":
-            hw = (ROAD_W[rec[5]] + 0.16) if rec[4] == "road" else 0.24
-        else:
-            hw = 0.16
-        sx, sy = self.p(ex, ey)
-        left, top = int(sx) - 60, int(sy) - 60
+        sx, sy = p(ex, ey)
+        left, top = int(sx) - 70, int(sy) - 50
+
+        if kind == "buffer":
+            def draw(tmp):
+                self.oriented_box(tmp, (ex, ey), (dx, dy), 0.16, 0.08, 4, (196, 44, 40), (230, 230, 226))
+            self.stamp(s, depth, left, top, 140, 100, int(ex) + int(ey) + 1, draw)
+            return
+
+        hw = rec[6]
+        nx, ny = -dy, dx
+        L = 1.3                       # length of the cutting
+        conc, conc_d, lip = (150, 146, 138), (120, 116, 110), (184, 180, 172)
 
         def draw(tmp):
-            p = self.p
-            if kind == "buffer":
-                self.oriented_box(tmp, (ex, ey), (dx, dy), hw, 0.08, 4, (196, 44, 40), (230, 230, 226))
-                return
-            h = 12 if rec[4] == "road" and rec[5] >= 2 else 10
-            nx, ny = -dy, dx
-            L = 1.3                                     # length of the cutting
+            facing = -(dx + dy) > 0   # the cutting is on the viewer's side of the mouth
+            if facing:
+                # looking down the cutting at the portal face, below street level
+                a_, b_ = (ex + nx * hw, ey + ny * hw), (ex - nx * hw, ey - ny * hw)
+                self.quad(tmp, [p(*a_), p(*b_), p(b_[0], b_[1], -8), p(a_[0], a_[1], -8)], conc_d)
+                i_, j_ = (ex + nx * (hw - 0.08), ey + ny * (hw - 0.08)), (ex - nx * (hw - 0.08), ey - ny * (hw - 0.08))
+                self.quad(tmp, [p(i_[0], i_[1], -2), p(j_[0], j_[1], -2), p(j_[0], j_[1], -8), p(i_[0], i_[1], -8)],
+                          (12, 12, 16))
 
-            def side_wall(sd):
-                o = hw + 0.05
+            def parapet(sd):
+                o = hw + 0.04
                 P0 = (ex - dx * L + nx * o * sd, ey - dy * L + ny * o * sd)
                 P1 = (ex + nx * o * sd, ey + ny * o * sd)
-                # a wedge of concrete rising from street level to the headwall
-                self.quad(tmp, [p(*P0), p(*P1), p(P1[0], P1[1], h), p(P0[0], P0[1], 1)],
-                          (150, 146, 138) if sd * (nx + ny) > 0 else (128, 124, 118))
-                pygame.draw.line(tmp, (186, 182, 174), p(P0[0], P0[1], 1), p(P1[0], P1[1], h))
+                self.quad(tmp, [p(*P0), p(*P1), p(P1[0], P1[1], 3), p(P0[0], P0[1], 3)],
+                          conc if sd * (nx + ny) > 0 else conc_d)
+                pygame.draw.line(tmp, lip, p(P0[0], P0[1], 3), p(P1[0], P1[1], 3))
 
-            sides = sorted((1, -1), key=lambda sd: sd * (nx + ny))      # far wall first
-            facing = -(dx + dy) > 0          # cutting (and opening) on the viewer's side
-            if not facing:
-                for sd in sides:
-                    side_wall(sd)
-            self.oriented_box(tmp, (ex, ey), (dx, dy), hw + 0.1, 0.16, h,
-                              (150, 146, 138), (104, 140, 80))        # grassy top: the hill
+            sides = sorted((1, -1), key=lambda sd: sd * (nx + ny))      # far side first
             if facing:
-                ix, iy = nx * (hw - 0.03), ny * (hw - 0.03)
-                a_, b_ = (ex + ix, ey + iy), (ex - ix, ey - iy)
-                self.quad(tmp, [p(*a_), p(*b_), p(b_[0], b_[1], h - 3), p(a_[0], a_[1], h - 3)],
-                          (14, 14, 18))
-                for sd in sides:
-                    side_wall(sd)
+                parapet(sides[0])
+                # the lip over the mouth
+                self.oriented_box(tmp, (ex, ey), (dx, dy), hw + 0.06, 0.12, 3, conc, lip)
+                parapet(sides[1])
+            else:
+                parapet(sides[0])
+                parapet(sides[1])
+                self.oriented_box(tmp, (ex, ey), (dx, dy), hw + 0.06, 0.12, 3, conc, lip)
 
-        self.stamp(s, depth, left, top, 120, 120, int(ex) + int(ey) + 1, draw)
+        self.stamp(s, depth, left, top, 140, 100, int(ex) + int(ey) + 1, draw)
 
     def portal_ramps(self, s):
         """The road/track darkens as it dips into each tunnel mouth."""
         p = self.p
         dark = (16, 16, 20)
-        for rec in self.data.get("portals", ()):
-            ex, ey, dx, dy, k, rc = rec
-            hw = ROAD_W[rc] if k == "road" else 0.16
+        for ex, ey, dx, dy, k, rc, hw in self.portal_groups():
             base = (ASPHALT_HW if rc == 3 else ASPHALT) if k == "road" else GRAVEL
             nx, ny = -dy, dx
             for i in range(8):
@@ -1665,8 +1698,8 @@ class CityRenderer:
                 tree_count[key] = tree_count.get(key, 0) + 1
                 o = ["tree", pos[0], pos[1], 0]
             per_tile.setdefault((int(o[1]), int(o[2])), []).append(o)
-        for kind in ("portal", "buffer"):
-            for rec in self.data.get(kind + "s", ()):
+        for kind, recs in (("portal", self.portal_groups()), ("buffer", self.data.get("buffers", ()))):
+            for rec in recs:
                 per_tile.setdefault((int(rec[0]), int(rec[1])), []).append([kind, rec[0], rec[1], rec])
         for v in per_tile.values():
             v.sort(key=lambda o: o[1] + o[2])

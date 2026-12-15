@@ -624,8 +624,8 @@ def bake(osm, bbox, lat):
             continue
         for g in geoms:
             for (x, y) in line_tiles([tproj(p) for p in g]):
-                if grid[y, x] in (ROAD, RAIL, WATER, POOL, PIER):
-                    continue
+                if grid[y, x] in (ROAD, RAIL, WATER, POOL, PIER) or bids[y, x]:
+                    continue      # never pave over buildings (Venice's calli are 2-5 m wide)
                 grid[y, x] = PLAZA
                 aux[y, x] = 0
                 bids[y, x] = 0
