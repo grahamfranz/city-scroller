@@ -56,6 +56,7 @@ CIVIC_TAGS = {"church", "cathedral", "chapel", "school", "university", "hospital
               "mosque", "temple", "synagogue", "fire_station", "library", "basilica",
               "shrine", "townhall", "courthouse", "grandstand"}
 
+PED_CARVE = 0.8     # pedestrian alleys open a building tile only if it's less covered than this
 ROAD_CLASS = {"motorway": 3, "trunk": 3, "motorway_link": 2, "trunk_link": 2,
               "primary": 2, "secondary": 2, "tertiary": 2, "primary_link": 2,
               "secondary_link": 2, "tertiary_link": 1, "residential": 1,
@@ -490,6 +491,7 @@ def bake(osm, bbox, lat):
     grid = np.zeros((GRID, GRID), np.uint8)
     aux = np.zeros((GRID, GRID), np.uint8)
     bids = np.zeros((GRID, GRID), np.int32)
+    cover = np.zeros((GRID, GRID), np.float32)     # building share of each tile
     for y in range(GRID):
         for x in range(GRID):
             c = np.bincount(cls_b[y, x], minlength=32)
@@ -500,6 +502,7 @@ def bake(osm, bbox, lat):
             if base == PITCH:
                 aux[y, x] = np.bincount(aux_b[y, x]).argmax()
             bc = np.bincount(bld_b[y, x], minlength=6)
+            cover[y, x] = bc[1:].sum() / (SS * SS)
             ids = bid_b[y, x][bid_b[y, x] > 0]
             if bc[1:].sum() >= 6 and base not in (WATER, POOL) and len(ids):
                 z = int(bc[1:].argmax()) + 1
@@ -624,8 +627,10 @@ def bake(osm, bbox, lat):
             continue
         for g in geoms:
             for (x, y) in line_tiles([tproj(p) for p in g]):
-                if grid[y, x] in (ROAD, RAIL, WATER, POOL, PIER) or bids[y, x]:
-                    continue      # never pave over buildings (Venice's calli are 2-5 m wide)
+                if grid[y, x] in (ROAD, RAIL, WATER, POOL, PIER):
+                    continue
+                if bids[y, x] and cover[y, x] >= PED_CARVE:
+                    continue      # mostly building: the alley is too narrow to show at 20 m
                 grid[y, x] = PLAZA
                 aux[y, x] = 0
                 bids[y, x] = 0
