@@ -2660,8 +2660,9 @@ class Saver:
         if self.weather in ("rain", "storm"):
             near = (140, 154, 176) if night > 0.5 else (184, 194, 212)
             far = (110, 120, 138) if night > 0.5 else (150, 160, 178)    # subtler, further away
-            # each drop falls a short way and lands on the city with a tiny splash,
-            # then a new drop starts somewhere else (stateless: a function of time)
+            # streaks of rain falling past the viewpoint: each is seen briefly, then a
+            # new one appears somewhere else (stateless: a function of time).  No
+            # splashes: at this altitude a visible splash would be car-sized.
             for i, (x0, ph, k) in enumerate(self.drops):
                 t = now * 2.2 * k + ph * 7
                 cyc = int(t)
@@ -2676,9 +2677,7 @@ class Saver:
                         pygame.draw.line(view, near, (int(x), int(y)), (int(x + 1.5), int(y + 6)))
                     else:
                         pygame.draw.line(view, far, (int(x), int(y)), (int(x + 1), int(y + 4)))
-                elif k > 0.9:                                        # splash
-                    view.fill(far, (int(lx) - 1, int(ly), 1, 1))
-                    view.fill(far, (int(lx) + 1, int(ly), 1, 1))
+
         else:
             bright = (226, 232, 244) if night > 0.5 else (250, 252, 255)
             dim = (170, 180, 200) if night > 0.5 else (196, 202, 214)
