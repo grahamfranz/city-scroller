@@ -40,7 +40,7 @@ import pygame  # noqa: E402
 
 DATA_DIR = os.path.expanduser("~/.local/share/city-scroller/cities")
 CACHE_DIR = os.path.expanduser("~/.cache/city-scroller")
-RENDER_VERSION = 24
+RENDER_VERSION = 28
 
 TW, TH = 32, 16          # tile diamond size in base pixels
 HW, HH = TW // 2, TH // 2
@@ -206,6 +206,7 @@ class CityRenderer:
         self.data = data
         self.season = data.get("_season", "summer")
         self.emitters = []          # (gx, gy, z px, depth limit) of roof vents / chimneys
+        self.surf = []              # (gx, gy, nx, ny) beach shoreline points facing open water
         self.road_lines = []
         self.road_meta = []          # parallel to road_lines: (oneway, lanes)
         roads_in = data.get("roads") or []
@@ -578,6 +579,229 @@ class CityRenderer:
             if self.is_bridge(x + dx, y + dy):
                 a, b = p(x + ax, y + ay, 0), p(x + bx, y + by, 0)
                 self.quad(s, [a, b, (b[0], b[1] - WATER_Z), (a[0], a[1] - WATER_Z)], col)
+
+    # ============================================================ shorelines
+    REFINE = None    # tile classes whose water/land edge follows the fine outline
+
+    def shores(self, s):
+        """Redraw shorelines along the 5 m water outline (marching squares), so
+        coasts, river banks and canals run straight or at 45 degrees instead of
+        stepping tile by tile.  Buildings, roads, rail, piers and bridges keep
+        their tiles."""
+        import base64
+        import numpy as np
+        enc = self.data.get("water_hr")
+        if not enc:
+            return
+        K = self.data.get("water_ss", 4)
+        n = self.n
+        N = n * K
+        H = np.unpackbits(np.frombuffer(base64.b64decode(enc), np.uint8))[:N * N].reshape(N, N).astype(bool)
+        T = np.array(self.t)
+        refine = np.isin(T, [WATER, GRASS, PARK, FOREST, BEACH, LU_RES, LU_COM, LU_IND, PLAZA,
+                             CEMETERY, CONSTRUCTION])
+        bridge = np.zeros((n, n), bool)
+        for y, x in zip(*np.nonzero(np.isin(T, [ROAD, RAIL]))):
+            bridge[y, x] = bool(self.is_bridge(x, y))
+        if self.bids:
+            refine &= np.array(self.bids) == 0
+        refine &= ~bridge
+        # leave edges tile-aligned next to streets, rail and buildings (city canals
+        # line up with their quays); smooth coasts, beaches and park banks
+        built = ~refine & (T != WATER)
+        near = built.copy()
+        near[1:, :] |= built[:-1, :]; near[:-1, :] |= built[1:, :]
+        near[:, 1:] |= built[:, :-1]; near[:, :-1] |= built[:, 1:]
+        refine &= ~near
+        # drop 5 m specks: 3x3 majority
+        Hp = np.pad(H, 1, mode="edge").astype(np.int8)
+        votes = sum(Hp[1 + dy:1 + dy + N, 1 + dx:1 + dx + N] for dy in (-1, 0, 1) for dx in (-1, 0, 1))
+        H = votes >= 5
+        drawn = (T == WATER) | (T == PIER) | bridge          # what pass 1 drew as water
+        up = lambda a: np.repeat(np.repeat(a, K, 0), K, 1)
+        W = np.where(up(refine), H, up(drawn))                # wanted water, per 5 m sample
+        Dw = up(drawn)
+        # marching cells sit between sample centres; process mixed cells and
+        # cells whose samples disagree with what was drawn
+        c4 = [W[:-1, :-1], W[:-1, 1:], W[1:, 1:], W[1:, :-1]]
+        mixed = (c4[0] != c4[1]) | (c4[1] != c4[2]) | (c4[2] != c4[3])
+        wrong = (W != Dw)
+        wrong4 = wrong[:-1, :-1] | wrong[:-1, 1:] | wrong[1:, 1:] | wrong[1:, :-1]
+        todo = np.argwhere(mixed | wrong4)
+        if not len(todo):
+            return
+        todo = todo[np.argsort(todo[:, 0] + todo[:, 1], kind="stable")]   # back to front
+
+        # land colour per tile, sampled from what pass 1 drew
+        p = self.p
+        col_cache = {}
+
+        def land_col(tx, ty):
+            key = (tx, ty)
+            if key not in col_cache:
+                t = self.t[ty][tx]
+                if t == BEACH:
+                    c = SAND
+                elif t == WATER or self.is_bridge(tx, ty) or t == PIER:
+                    c = None
+                else:
+                    sx, sy = p(tx + 0.5, ty + 0.5, 0)
+                    px = [tuple(s.get_at((int(sx) + dx, int(sy) + dy)))[:3]
+                          for dx, dy in ((0, 0), (-3, 0), (3, 0), (0, -2), (0, 2))]
+                    px.sort(key=sum)
+                    c = px[2]
+                col_cache[key] = c
+            return col_cache[key]
+
+        cells = []
+        for j, i in todo:
+            # corners: a=(i,j) b=(i+1,j) c=(i+1,j+1) d=(i,j+1), in 5 m sample units
+            corners = [(i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1)]
+            wet = [bool(W[cy, cx]) for cx, cy in corners]
+            g = [((cx + 0.5) / K, (cy + 0.5) / K) for cx, cy in corners]
+            land, water, edges = [], [], []
+            mids = []
+            for k in range(4):
+                a, b = g[k], g[(k + 1) % 4]
+                (water if wet[k] else land).append(a)
+                if wet[k] != wet[(k + 1) % 4]:
+                    m = ((a[0] + b[0]) / 2, (a[1] + b[1]) / 2)
+                    land.append(m)
+                    water.append(m)
+                    mids.append((m, k))
+            # contour segments: pair up the crossing points (saddles: two segments)
+            if len(mids) == 2:
+                edges.append((mids[0][0], mids[1][0]))
+            elif len(mids) == 4:
+                edges.append((mids[0][0], mids[1][0]))
+                edges.append((mids[2][0], mids[3][0]))
+            # colour: the tile under a land corner (prefer one drawn as land)
+            lc = None
+            for k in range(4):
+                if not wet[k]:
+                    cx, cy = corners[k]
+                    lc = land_col(cx // K, cy // K)
+                    if lc:
+                        break
+            if lc is None:
+                for dx, dy in ((0, 0), (-1, 0), (0, -1), (1, 0), (0, 1), (-1, -1), (1, 1)):
+                    tx, ty = i // K + dx, j // K + dy
+                    if 0 <= tx < n and 0 <= ty < n and land_col(tx, ty):
+                        lc = land_col(tx, ty)
+                        break
+            cells.append((g, land, water, edges, lc or (110, 150, 80), wet))
+
+        beach_t = up(T == BEACH)
+        sand = beach_t & ~W
+
+        def grow(m, steps):
+            out = [m]
+            cur = m.copy()
+            for _ in range(steps):
+                nxt = cur.copy()
+                nxt[1:, :] |= cur[:-1, :]; nxt[:-1, :] |= cur[1:, :]
+                nxt[:, 1:] |= cur[:, :-1]; nxt[:, :-1] |= cur[:, 1:]
+                out.append(nxt)
+                cur = nxt
+            return out
+
+        rings = grow(sand, 4)          # water within 1..4 samples (5-20 m) of sand: shallows
+        # A: water (at street level too, to wipe the old stepped banks) and land
+        for g, land, water, edges, lc, wet in cells:
+            if len(water) >= 3:
+                self.quad(s, [p(x, y, 0) for x, y in water], WATER_C)
+                self.quad(s, [p(x, y, WATER_Z) for x, y in water], WATER_C)
+            if len(land) >= 3:
+                self.quad(s, [p(x, y, 0) for x, y in land], lc)
+        # shallows: lighter, greener water close to the sand (paler nearer the beach)
+        shallow = (96, 168, 196)
+        for k in range(4, 0, -1):
+            band = rings[k] & W & ~rings[k - 1]
+            col = mix(WATER_C, shallow, 0.25 + 0.15 * (4 - k))
+            for j, i in np.argwhere(band):
+                x0, y0 = i / K, j / K
+                self.quad(s, [p(x0, y0, WATER_Z), p(x0 + 1 / K, y0, WATER_Z),
+                              p(x0 + 1 / K, y0 + 1 / K, WATER_Z), p(x0, y0 + 1 / K, WATER_Z)], col)
+        # B: bank faces where the water side faces the viewer
+        for g, land, water, edges, lc, wet in cells:
+            cx = sum(x for x, _ in g) / 4
+            cy = sum(y for _, y in g) / 4
+            for a, b in edges:
+                ex, ey = b[0] - a[0], b[1] - a[1]
+                nx, ny = ey, -ex                      # a normal; point it land -> water
+                lx = [q for q, w in zip(g, wet) if not w]
+                if lx:
+                    mx, my = (a[0] + b[0]) / 2, (a[1] + b[1]) / 2
+                    if (lx[0][0] - mx) * nx + (lx[0][1] - my) * ny > 0:
+                        nx, ny = -nx, -ny
+                if nx + ny <= 0:
+                    continue
+                col = DIRT_D if nx > ny else DIRT
+                self.quad(s, [p(*a, 0), p(*b, 0), p(*b, WATER_Z), p(*a, WATER_Z)], col)
+                if lc != SAND:
+                    pygame.draw.line(s, shade(lc, 0.72), p(*a, 0), p(*b, 0))
+        # C: land in front covers bank faces and the lowered water behind it;
+        # that includes plain land cells just in front of a shoreline cell
+        done = {(int(j), int(i)) for j, i in todo}
+        front = set()
+        for j, i in done:
+            for dj, di in ((0, 1), (1, 0), (1, 1)):
+                q = (j + dj, i + di)
+                if q not in done and q[0] < N - 1 and q[1] < N - 1:
+                    front.add(q)
+        extra = []
+        for j, i in front:
+            if W[j, i] or W[j, i + 1] or W[j + 1, i] or W[j + 1, i + 1]:
+                continue
+            g = [((i + 0.5) / K, (j + 0.5) / K), ((i + 1.5) / K, (j + 0.5) / K),
+                 ((i + 1.5) / K, (j + 1.5) / K), ((i + 0.5) / K, (j + 1.5) / K)]
+            lc = land_col(min(n - 1, (i + 1) // K), min(n - 1, (j + 1) // K))
+            if lc:
+                extra.append((j + i, g, lc))
+        order = [(int(j + i), land, lc) for (j, i), (g, land, water, edges, lc, wet) in zip(todo, cells)
+                 if len(land) >= 3 and any(wet)] + [(k, g, lc) for k, g, lc in extra]
+        for _, poly, lc in sorted(order, key=lambda o: o[0]):
+            self.quad(s, [p(x, y, 0) for x, y in poly], lc)
+        # wet sand along the waterline
+        wet_sand = (186, 166, 116)
+        for g, land, water, edges, lc, wet in cells:
+            if lc == SAND and any(wet) and len(land) >= 3:
+                self.quad(s, [p(x, y, 0) for x, y in land], wet_sand)
+        # bank faces again, over the repainted land behind them
+        for g, land, water, edges, lc, wet in cells:
+            for a, b in edges:
+                ex, ey = b[0] - a[0], b[1] - a[1]
+                nx, ny = ey, -ex
+                lx = [q for q, w in zip(g, wet) if not w]
+                if lx:
+                    mx, my = (a[0] + b[0]) / 2, (a[1] + b[1]) / 2
+                    if (lx[0][0] - mx) * nx + (lx[0][1] - my) * ny > 0:
+                        nx, ny = -nx, -ny
+                if nx + ny > 0:
+                    if lc == SAND:      # beaches slope into the sea: no dirt bank
+                        col = (164, 146, 100) if nx > ny else (176, 158, 110)
+                    else:
+                        col = DIRT_D if nx > ny else DIRT
+                    self.quad(s, [p(*a, 0), p(*b, 0), p(*b, WATER_Z), p(*a, WATER_Z)], col)
+        # surf points: water samples touching sand, facing open water
+        self.water_fine = W
+        touch = rings[1] & W
+        for j, i in np.argwhere(touch):
+            # face away from the sand around it (a 7x7 window smooths the 5 m steps)
+            j0, j1, i0, i1 = max(0, j - 3), min(N, j + 4), max(0, i - 3), min(N, i + 4)
+            win = sand[j0:j1, i0:i1]
+            dj, di = np.nonzero(win)
+            nx = -float((di + i0 - i).sum())
+            ny = -float((dj + j0 - j).sum())
+            L = math.hypot(nx, ny)
+            if not L:
+                continue
+            nx, ny = nx / L, ny / L
+            # open water out to ~40 m: real surf, not a pond or canal edge
+            ok = all(0 <= int(j + ny * r) < N and 0 <= int(i + nx * r) < N and W[int(j + ny * r), int(i + nx * r)]
+                     for r in (2, 4, 6, 8))
+            if ok:
+                self.surf.append([round((i + 0.5) / K, 3), round((j + 0.5) / K, 3), round(nx, 2), round(ny, 2)])
 
     # ================================================================ ground
     def ground(self, s, x, y):
@@ -1014,6 +1238,46 @@ class CityRenderer:
                 info.append(self.describe(t, self.h[y][x], tiles, rec, cid))
         return comp, info
 
+    def nearby_levels(self, mx, my, r=15):
+        """Median mapped height (levels) of the buildings within r tiles (300 m),
+        or None if fewer than 4 nearby buildings have a mapped height.  Works the
+        same anywhere: unmapped buildings take after their mapped neighbours."""
+        if getattr(self, "_known", None) is None:
+            self._known = {}
+            bids, recs = self.bids, self.brecs
+            acc = {}
+            if bids and recs:
+                for y in range(self.n):
+                    for x in range(self.n):
+                        b = bids[y][x]
+                        if b and recs[b] and recs[b].get("lv"):
+                            a_ = acc.setdefault(b, [0, 0, 0])
+                            a_[0] += x; a_[1] += y; a_[2] += 1
+            for b, (sx, sy, k) in acc.items():
+                cx, cy = sx / k, sy / k
+                self._known.setdefault((int(cx) // 8, int(cy) // 8), []).append((cx, cy, recs[b]["lv"]))
+        found = []
+        for cx in range(int(mx - r) // 8, int(mx + r) // 8 + 1):
+            for cy in range(int(my - r) // 8, int(my + r) // 8 + 1):
+                for x, y, lv in self._known.get((cx, cy), ()):
+                    d2 = (x - mx) ** 2 + (y - my) ** 2
+                    if d2 <= r * r:
+                        found.append((d2, lv))
+        if len(found) < 4:
+            return None
+        # the 8 nearest mapped buildings; a bit under their median, because the
+        # buildings people bother to map heights for skew tall
+        vals = sorted(lv for _, lv in sorted(found)[:8])
+        return vals[int(len(vals) * 0.4)]
+
+    def local_density(self, mx, my, r=3):
+        n, cnt, tot = self.n, 0, 0
+        for y in range(max(0, int(my) - r), min(n, int(my) + r + 1)):
+            for x in range(max(0, int(mx) - r), min(n, int(mx) + r + 1)):
+                tot += 1
+                cnt += self.t[y][x] in BUILDING
+        return cnt / tot if tot else 0
+
     def describe(self, zone, h, tiles, rec, cid):
         rng = random.Random(f"{self.name}:{cid}")
         b = {"zone": zone, "tiles": tiles, "size": len(tiles)}
@@ -1029,11 +1293,19 @@ class CityRenderer:
         kind = rec.get("kind") if rec else None
         lv = (rec or {}).get("lv") or h
         guessed = not lv
-        if guessed:
+        near = self.nearby_levels(mx, my) if guessed and zone in (RES, COM) and not kind else None
+        if guessed and near:
+            # like the neighbours whose heights are mapped (Copacabana's towers,
+            # a street of row houses), give or take
+            lv = max(1.6, round(near * rng.uniform(0.75, 1.2), 1))
+        elif guessed:
+            dense = self.local_density(mx, my)
             if kind in ("church", "mosque", "temple"):
                 lv = 4
             elif kind == "stadium":
                 lv = 5
+            elif zone == RES and dense > 0.5:
+                lv = rng.choice((3, 4, 5, 5, 6, 7))     # packed blocks: apartments, not cottages
             elif zone == RES:
                 lv = rng.choice((2, 2, 3, 3, 4, 5)) if len(tiles) > 3 else rng.choice((1.6, 2, 2))
             elif zone == COM:
@@ -1556,10 +1828,41 @@ class CityRenderer:
                      (ex - dx * a1 + nx * hw, ey - dy * a1 + ny * hw)]
                 self.quad(s, [p(*v) for v in q], c)
 
+    BEACH_COLS = ((220, 60, 50), (240, 200, 60), (60, 120, 200), (240, 240, 236), (60, 170, 120),
+                  (240, 130, 40), (200, 80, 160))
+
+    def beach_thing(self, s, kind, gx, gy, r):
+        p = self.p
+        sx, sy = p(gx, gy, 0)
+        sx, sy = int(sx), int(sy)
+        c1 = self.BEACH_COLS[int(r * 997) % len(self.BEACH_COLS)]
+        if kind == "towel":
+            q = [p(gx, gy, 0), p(gx + 0.07, gy, 0), p(gx + 0.07, gy + 0.13, 0), p(gx, gy + 0.13, 0)]
+            if r > 0.5:
+                q = [p(gx, gy, 0), p(gx + 0.13, gy, 0), p(gx + 0.13, gy + 0.07, 0), p(gx, gy + 0.07, 0)]
+            self.quad(s, q, c1)
+        elif kind == "umbrella":
+            c2 = (240, 240, 236) if c1 != (240, 240, 236) else (220, 60, 50)
+            pygame.draw.ellipse(s, shade(SAND, 0.82), (sx - 3, sy - 1, 8, 3))      # shadow
+            pygame.draw.line(s, (236, 236, 230), (sx, sy), (sx, sy - 7))
+            pygame.draw.polygon(s, c1, [(sx - 5, sy - 7), (sx, sy - 10), (sx + 5, sy - 7)])
+            pygame.draw.polygon(s, c2, [(sx - 2, sy - 7), (sx, sy - 10), (sx + 2, sy - 7)])
+            pygame.draw.line(s, shade(c1, 0.7), (sx - 5, sy - 7), (sx + 5, sy - 7))
+        elif kind == "lifeguard":
+            for dx in (-3, 3):
+                pygame.draw.line(s, (200, 200, 196), (sx + dx, sy), (sx + dx, sy - 7))
+            s.fill((236, 236, 230), (sx - 4, sy - 13, 9, 6))
+            s.fill((200, 200, 196), (sx + 1, sy - 13, 4, 6))
+            pygame.draw.polygon(s, (210, 56, 46), [(sx - 5, sy - 13), (sx, sy - 16), (sx + 6, sy - 13)])
+            pygame.draw.line(s, (40, 40, 44), (sx + 6, sy - 13), (sx + 6, sy - 20))    # flag pole
+            s.fill((230, 70, 60), (sx + 7, sy - 20, 3, 2))
+
     def draw_object(self, s, depth, o, ox, oy):
         kind, gx, gy, hm = o
         if kind in ("portal", "buffer"):
             return self.draw_portal(s, depth, kind, hm)
+        if kind in ("umbrella", "towel", "lifeguard"):
+            return self.beach_thing(s, kind, gx, gy, hm)
         p = self.p
         rng = self.rng
         if kind == "tree":
@@ -1676,6 +1979,7 @@ class CityRenderer:
         for d in range(2 * n - 1):
             for x in range(max(0, d - n + 1), min(n, d + 1)):
                 self.ground(s, x, d - x)
+        self.shores(s)
         self.pitch_overlays(s)
         if self.road_lines or self.rail_lines:
             self.draw_network(s)
@@ -1698,6 +2002,30 @@ class CityRenderer:
                 tree_count[key] = tree_count.get(key, 0) + 1
                 o = ["tree", pos[0], pos[1], 0]
             per_tile.setdefault((int(o[1]), int(o[2])), []).append(o)
+        # beach life on dry sand: umbrellas and towels in season, lifeguard towers
+        density = {"summer": 0.45, "spring": 0.1, "autumn": 0.08}.get(self.season, 0)
+        brng = random.Random(self.name + "beach")
+        n = self.n
+        for y in range(n):
+            for x in range(n):
+                if self.t[y][x] != BEACH:
+                    continue
+                wet_nb = any(0 <= x + dx < n and 0 <= y + dy < n and self.t[y + dy][x + dx] == WATER
+                             for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)))
+                near_sea = any(0 <= x + dx < n and 0 <= y + dy < n and self.t[y + dy][x + dx] == WATER
+                               for dx in (-2, 0, 2) for dy in (-2, 0, 2))
+                if near_sea and (x * 7 + y * 13) % 89 == 0:
+                    per_tile.setdefault((x, y), []).append(["lifeguard", x + 0.5, y + 0.5, 0])
+                    continue
+                if wet_nb:
+                    continue
+                k = density * 2
+                while k > 0:
+                    if brng.random() < min(1, k):
+                        gx, gy = x + brng.uniform(0.15, 0.85), y + brng.uniform(0.15, 0.85)
+                        kind = "umbrella" if brng.random() < 0.6 else "towel"
+                        per_tile.setdefault((x, y), []).append([kind, gx, gy, brng.random()])
+                    k -= 1
         for kind, recs in (("portal", self.portal_groups()), ("buffer", self.data.get("buffers", ()))):
             for rec in recs:
                 per_tile.setdefault((int(rec[0]), int(rec[1])), []).append([kind, rec[0], rec[1], rec])
@@ -1776,6 +2104,8 @@ class City:
             pygame.image.save(depth, dcache)
             with open(cache.replace(".png", "-vents.json"), "w") as f:
                 json.dump(r.emitters, f)
+            with open(cache.replace(".png", "-surf.json"), "w") as f:
+                json.dump(r.surf, f)
         import numpy as np
         # (tobytes + frombuffer is ~50x faster than surfarray.array_red/array3d here)
         W, H = depth.get_size()
@@ -1786,6 +2116,11 @@ class City:
                 vents = json.load(f)
         except (OSError, ValueError):
             vents = []
+        try:
+            with open(cache.replace(".png", "-surf.json")) as f:
+                self.surf = json.load(f)
+        except (OSError, ValueError):
+            self.surf = []
         self.vents = []
         for gx, gy, z, lim in vents:
             sx, sy = self.proj(gx, gy, z)
@@ -1813,6 +2148,9 @@ class City:
         pts = [self.proj(x + 0.5, y + 0.5, WATER_Z) for x, y in self.water]
         self.water_sx = np.array([p[0] for p in pts], dtype=np.float32)
         self.water_sy = np.array([p[1] for p in pts], dtype=np.float32)
+        sp = [self.proj(gx, gy, WATER_Z) for gx, gy, _, _ in self.surf]
+        self.surf_sx = np.array([q[0] for q in sp], dtype=np.float32)
+        self.surf_sy = np.array([q[1] for q in sp], dtype=np.float32)
         open_set = set(self.open_water)
         self.canal_water = [t for t in self.water
                             if t not in open_set and sum((t[0] + dx, t[1] + dy) in self.water_set
@@ -2808,6 +3146,44 @@ class Saver:
             cache[slot] = c = (key, surf)
         return c[1]
 
+    def draw_surf(self, view, now, ix, iy):
+        """Waves rolling in to the beach and foam at the waterline.  Each shore
+        point carries a few crests moving in along its normal; neighbouring
+        points share the phase, so the crests read as long lines."""
+        c = self.city
+        sx, sy = c.surf_sx, c.surf_sy
+        on = ((sx > ix - 40) & (sx < ix + self.vw + 40) &
+              (sy > iy - 40) & (sy < iy + self.vh + 40)).nonzero()[0]
+        if not len(on):
+            return
+        p = c.proj
+        wm, depth = c.watermask, c.depth
+        W_, H_ = wm.shape
+        white = (236, 244, 248)
+        foam_k = 0.55 + 0.25 * math.sin(now * 1.1)
+        for i in on:
+            gx, gy, nx, ny = c.surf[i]
+            tx, ty = -ny * 0.19, nx * 0.19          # half a crest segment, along the shore
+            lim = int(gx) + int(gy) + 1
+            off = 0.06 * math.sin(gx * 0.21 + gy * 0.13)    # slow along the shore: long crests
+            crests = []
+            for k in range(3):
+                f = (now * 0.09 + k / 3 + off) % 1.0
+                if f < 0.15:
+                    continue
+                a = ((f - 0.15) / 0.85) ** 1.4
+                crests.append(((1 - f) * 2.4, a * 0.85))
+            crests.append((0.06, foam_k))         # the wash at the waterline
+            for d, a in crests:
+                qx, qy = gx + nx * d, gy + ny * d
+                ax, ay = p(qx - tx, qy - ty, WATER_Z)
+                bx, by = p(qx + tx, qy + ty, WATER_Z)
+                mx, my = int((ax + bx) / 2), int((ay + by) / 2)
+                if not (0 <= mx < W_ and 0 <= my < H_) or not wm[mx, my] or depth[mx, my] > lim:
+                    continue
+                pygame.draw.line(view, mix(WATER_C, white, a),
+                                 (int(ax) - ix, int(ay) - iy), (int(bx) - ix, int(by) - iy))
+
     def put_water(self, view, wx, wy, col, limit):
         """A water glint: only where the map actually shows water (not on a
         street ribbon or bridge deck that overlaps a water tile)."""
@@ -2944,6 +3320,9 @@ class Saver:
                 ox = int(((x * 5 + y * 3) % 7) - 3)
                 for k in range(4):
                     self.put_water(view, int(sx) + ox + k, int(sy) + 1, (24, 64, 128), lim)
+
+        if len(c.surf):
+            self.draw_surf(view, now, ix, iy)
 
         # boats
         for b in self.boats:

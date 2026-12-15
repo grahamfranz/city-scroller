@@ -10,6 +10,11 @@ streets marked as such), pedestrian streets are paved walkways without cars, and
 and railways that go underground end at a tunnel mouth: cars and trains drive in and
 come out of another one. Railway lines that end above ground get buffer stops.
 Ferries follow their real routes, and boats, cars and trains move along the real network.
+Coasts, river banks and ponds follow OSM's outline at 5 m resolution (traced in straight
+and 45-degree pixel steps), while streets, buildings and quays keep the tile grid.
+Beaches get shallows, wet sand and surf rolling in, with umbrellas and towels in season.
+Buildings with no mapped height take after their nearest mapped neighbours, so a
+district keeps its character (Copacabana's towers, Venice's low palazzi) anywhere.
 
 Each city is lit for its real time of day: the sun's position is worked out from the
 city's latitude/longitude and the current date and time, so you get daylight, a golden

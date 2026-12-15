@@ -12,6 +12,7 @@ Usage:
     fetch_cities.py --check         # show per-city sanity metrics (bakes warn on big swings)
     fetch_cities.py "Name" lat lon  # fetch a single extra city
 """
+import base64
 import json
 import math
 import os
@@ -508,6 +509,8 @@ def bake(osm, bbox, lat):
         a = np.array(img).reshape(GRID, SS, GRID, SS)
         return a.transpose(0, 2, 1, 3).reshape(GRID, GRID, SS * SS)
 
+    # fine water outline (5 m): the renderer draws shorelines along it
+    water_hr = np.packbits(np.array(cls) == WATER)
     cls_b = blocks(cls)
     aux_b = blocks(aux_img)
     bld_b = blocks(bld)
@@ -737,7 +740,8 @@ def bake(osm, bbox, lat):
     return {"tiles": grid, "aux": aux, "heights": heights, "bids": new_bids,
             "buildings": blist, "objects": objects, "ferries": ferries,
             "roads": road_lines, "road_meta": road_meta, "rails": rail_lines,
-            "portals": portals, "buffers": buffers}
+            "portals": portals, "buffers": buffers,
+            "water_hr": base64.b64encode(water_hr.tobytes()).decode(), "water_ss": SS}
 
 
 # ------------------------------------------------------------ sanity check ---
