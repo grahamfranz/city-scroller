@@ -3377,20 +3377,41 @@ class Saver:
             self.rng.shuffle(self.order)
         self.load(self.order.pop())
 
+    def on_map(self, pt):
+        """True if the whole view at camera position pt shows map (the map is a
+        diamond; the corners of its bounding image are empty)."""
+        proj = self.city.proj
+        (ox, oy), (ax, ay), (bx, by) = proj(0, 0), proj(1, 0), proj(0, 1)
+        a, b, c, d = ax - ox, bx - ox, ay - oy, by - oy
+        det = a * d - b * c
+        n = self.city.n
+        for vx, vy in ((pt[0], pt[1]), (pt[0] + self.vw, pt[1]),
+                       (pt[0], pt[1] + self.vh), (pt[0] + self.vw, pt[1] + self.vh)):
+            u, v = vx - ox, vy - oy
+            gx, gy = (d * u - b * v) / det, (-c * u + a * v) / det
+            if not (0.5 <= gx <= n - 0.5 and 0.5 <= gy <= n - 0.5):
+                return False
+        return True
+
     def rand_point(self, far_from=None):
         n = self.city.n
         best = None
-        for _ in range(30):
+        for _ in range(60):
             gx = self.rng.uniform(n * 0.22, n * 0.78)
             gy = self.rng.uniform(n * 0.22, n * 0.78)
             sx, sy = self.city.proj(gx, gy)
-            pt = (sx - self.vw / 2, sy - self.vh / 2 - 30)
+            pt = self.clamp((sx - self.vw / 2, sy - self.vh / 2 - 30))
+            if not self.on_map(pt):
+                continue
             if far_from is None:
-                return self.clamp(pt)
+                return pt
             dist = math.hypot(pt[0] - far_from[0], pt[1] - far_from[1])
             if best is None or abs(dist - 700) < abs(best[0] - 700):
                 best = (dist, pt)
-        return self.clamp(best[1])
+        if best is None:                     # (tiny window or map): the centre always fits
+            sx, sy = self.city.proj(n / 2, n / 2)
+            return self.clamp((sx - self.vw / 2, sy - self.vh / 2))
+        return best[1]
 
     def clamp(self, pt):
         W, H = self.city.surface.get_size()
