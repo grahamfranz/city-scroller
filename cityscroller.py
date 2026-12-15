@@ -454,7 +454,8 @@ def built_up(data):
 
 
 # cars per tile length on (small, main, trunk) roads: through traffic, and more where it's built up
-TRAFFIC = {1: (0.006, 0.12), 2: (0.035, 0.15), 3: (0.14, 0.12)}
+TRAFFIC = {1: (0.006, 0.2), 2: (0.035, 0.36), 3: (0.16, 0.36)}
+MAX_CARS = 1800
 
 
 def parking_use(data):
@@ -2963,7 +2964,7 @@ class City:
         segs = [q for q in self.traffic if q[0] < q[1]]
         load = [self.traffic[q] * math.hypot(nodes[q[0]][0] - nodes[q[1]][0], nodes[q[0]][1] - nodes[q[1]][1])
                 for q in segs]
-        count = min(600, int(sum(load) * k + 0.5))
+        count = min(MAX_CARS, int(sum(load) * k + 0.5))
         cars = []
         for a, b in (rng.choices(segs, load, k=count) if count else ()):
             car = GraphMover(self, self.road_graph, rng, rng.uniform(0.9, 1.7), 0.11)
@@ -3832,9 +3833,20 @@ class GraphMover:
         self.portals = city.portal_nodes.get(self.net_kind, [])
         self.portal_set = set(self.portals)
 
+    _seg = None
+    near = True         # within or close to the view (set while drawing)
+
     def seg_len(self):
+        if self._seg != (self.a, self.b):
+            (ax, ay), (bx, by) = self.nodes[self.a], self.nodes[self.b]
+            self._seg, self._len = (self.a, self.b), math.hypot(bx - ax, by - ay) or 1e-6
+        return self._len
+
+    def rough_pos(self):
+        """Screen position give or take a few pixels: cheap, to rule out far-away cars."""
         (ax, ay), (bx, by) = self.nodes[self.a], self.nodes[self.b]
-        return math.hypot(bx - ax, by - ay) or 1e-6
+        f = self.t / self.seg_len()
+        return self.city.proj(ax + (bx - ax) * f, ay + (by - ay) * f)
 
     def choose(self, cur, prev):
         opts = self.adj[cur]
@@ -4493,7 +4505,13 @@ class Saver:
         if getattr(self, "_wx", None) is not None:
             self.set_weather(self._wx)
             self._wx = None
-        for m in self.cars + self.trains + self.boats + self.clouds + self.flocks:
+        self.tick = k = (getattr(self, "tick", 0) + 1) % 5
+        for i, car in enumerate(self.cars):      # cars out of sight move in fewer, bigger steps
+            if getattr(car, "near", True):
+                car.update(dt)
+            elif i % 5 == k:
+                car.update(dt * 5)
+        for m in self.trains + self.boats + self.clouds + self.flocks:
             m.update(dt)
         self.update_sky_show(dt)
         self.update_people(dt)
@@ -5045,6 +5063,10 @@ class Saver:
         # cars
         lamps = []
         for c in self.cars:
+            if isinstance(c, GraphMover):
+                c.near = self.visible(*c.rough_pos(), 40)
+                if not c.near:
+                    continue
             (sx, sy), (dx, dy) = c.pos()
             if getattr(c, "hidden", False) or not self.visible(sx, sy, 4):
                 continue
