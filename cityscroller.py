@@ -40,7 +40,7 @@ import pygame  # noqa: E402
 
 DATA_DIR = os.path.expanduser("~/.local/share/city-scroller/cities")
 CACHE_DIR = os.path.expanduser("~/.cache/city-scroller")
-RENDER_VERSION = 19
+RENDER_VERSION = 20
 
 TW, TH = 32, 16          # tile diamond size in base pixels
 HW, HH = TW // 2, TH // 2
@@ -1239,8 +1239,8 @@ class CityRenderer:
         kind = b["kind"]
         # remember some roof vents (grid coords + roof height) for winter steam
         if (x, y) == b.get("center") and kind not in ("stadium", "greenhouse", "garage") and \
-                (x * 131 + y * 71) % 100 < 40:
-            self.emitters.append((x + 0.5, y + 0.5, int(h) + 2, x + y + 1))
+                (x * 131 + y * 71) % 100 < 40 and steam_pick(x + 0.5, y + 0.5):
+            self.flue(s, x + 0.5, y + 0.5, h)
         if kind == "tower":
             if rng.random() < 0.07:
                 self.box(s, x + 0.35, y + 0.35, x + 0.6, y + 0.6, h, 4, (170, 170, 170))
@@ -1415,8 +1415,19 @@ class CityRenderer:
         s.fill(shade(wood, 0.7), (sx + 1, sy - 9, 2, 6))
         pygame.draw.polygon(s, (70, 60, 52), [(sx - 4, sy - 9), (sx + 3, sy - 9), (sx, sy - 12)])
 
+    def flue(self, s, gx, gy, z):
+        """A small metal rooftop stack: the source of a winter steam plume."""
+        sx, sy = self.p(gx, gy, z)
+        sx, sy = int(sx), int(sy)
+        s.fill((122, 124, 130), (sx - 2, sy - 4, 2, 5))     # lit side
+        s.fill((92, 94, 100), (sx, sy - 4, 2, 5))           # shaded side
+        s.fill((150, 152, 158), (sx - 3, sy - 6, 6, 2))     # rain cap
+        s.fill((60, 60, 64), (sx - 2, sy - 5, 4, 1))
+        self.emitters.append((gx, gy, int(z) + 7, int(gx) + int(gy) + 1))
+
     def chimney(self, s, gx, gy, z, height):
-        self.emitters.append((gx, gy, int(z + height) + 1, int(gx) + int(gy) + 1))
+        if steam_pick(gx, gy):
+            self.emitters.append((gx, gy, int(z + height) + 1, int(gx) + int(gy) + 1))
         sx, sy = self.p(gx, gy, z)
         sx, sy = int(sx), int(sy)
         hh = int(height)
@@ -1724,8 +1735,6 @@ class City:
             vents = []
         self.vents = []
         for gx, gy, z, lim in vents:
-            if (int(gx * 37) + int(gy * 53)) % 10 >= 2:      # keep ~20% (about 1 building in 12)
-                continue
             sx, sy = self.proj(gx, gy, z)
             sx, sy = int(sx), int(sy)
             # skip vents hidden behind something nearer
@@ -1829,6 +1838,11 @@ class City:
     def bridge(self, x, y):
         return (x, y) in self.roads and self.aux[y][x] & BRIDGE_FLAG or \
             (x, y) in self.rails and self.aux[y][x] & BRIDGE_FLAG
+
+
+def steam_pick(gx, gy):
+    """Which vents/chimneys steam in winter (~20% of candidates)."""
+    return (int(gx * 37) + int(gy * 53)) % 10 < 2
 
 
 def stitch_routes(routes, join=0.6, min_len=12):
@@ -2622,7 +2636,7 @@ class Saver:
         kind, amount = w
         self.weather, self.wx_amount = kind, amount
         rng = self.rng
-        n = {"rain": 300, "storm": 300, "snow": 360}.get(kind, 0)
+        n = {"rain": 150, "storm": 230, "snow": 360}.get(kind, 0)
         n = int(n * amount)
         # precipitation particles in view space: (x, y phase, speed factor)
         self.drops = [(rng.uniform(-60, self.vw + 20), rng.uniform(0, 1), rng.uniform(0.75, 1.25))
@@ -2644,12 +2658,27 @@ class Saver:
             elif now > self.next_flash + 0.3:
                 self.next_flash = now + self.rng.uniform(6, 20)
         if self.weather in ("rain", "storm"):
-            col = (150, 166, 190) if night > 0.5 else (196, 206, 222)
-            span = vh + 40
-            for x0, ph, k in self.drops:
-                y = (ph * span + now * 330 * k) % span - 20
-                x = x0 + y * 0.25
-                pygame.draw.line(view, col, (int(x), int(y)), (int(x + 1.5), int(y + 6)))
+            near = (140, 154, 176) if night > 0.5 else (184, 194, 212)
+            far = (110, 120, 138) if night > 0.5 else (150, 160, 178)    # subtler, further away
+            # each drop falls a short way and lands on the city with a tiny splash,
+            # then a new drop starts somewhere else (stateless: a function of time)
+            for i, (x0, ph, k) in enumerate(self.drops):
+                t = now * 2.2 * k + ph * 7
+                cyc = int(t)
+                f = t - cyc
+                h = (i * 73856093 ^ cyc * 19349663) & 0xFFFFFF
+                lx, ly = h % (vw + 40) - 20, (h >> 12) % vh          # where it lands
+                fall = 50 + 40 * k
+                if f < 0.82:
+                    y = ly - fall * (1 - f / 0.82)
+                    x = lx - (ly - y) * 0.25
+                    if k > 1.1:
+                        pygame.draw.line(view, near, (int(x), int(y)), (int(x + 1.5), int(y + 6)))
+                    else:
+                        pygame.draw.line(view, far, (int(x), int(y)), (int(x + 1), int(y + 4)))
+                elif k > 0.9:                                        # splash
+                    view.fill(far, (int(lx) - 1, int(ly), 1, 1))
+                    view.fill(far, (int(lx) + 1, int(ly), 1, 1))
         else:
             bright = (226, 232, 244) if night > 0.5 else (250, 252, 255)
             dim = (170, 180, 200) if night > 0.5 else (196, 202, 214)
