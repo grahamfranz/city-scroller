@@ -24,6 +24,11 @@ which places are desert or parched, and the ground turns white when there is rea
 lying there now (or, offline, when the month is normally freezing).
 Palms grow where winters are warm: mostly in hot deserts and along tropical beaches.
 
+Cattle graze on mapped pasture and meadow in farm country, and on some of the unlabelled
+fields. Parking lots fill according to the buildings around them and the local hour;
+umbrellas come out on beaches near built-up places when it is warm, dry and daytime there.
+These are estimates: nothing live says how full a real lot or beach is.
+
 Private places: list them in `~/.config/city-scroller/cities.txt` (same format as
 `cities.txt`) and run `./fetch_cities.py`. That file and the map data stay outside the repo.
 Coordinates do go to OpenStreetMap's Overpass server (exact) and to Open-Meteo (rounded to

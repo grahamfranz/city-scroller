@@ -40,7 +40,7 @@ import pygame  # noqa: E402
 
 DATA_DIR = os.path.expanduser("~/.local/share/city-scroller/cities")
 CACHE_DIR = os.path.expanduser("~/.cache/city-scroller")
-RENDER_VERSION = 34
+RENDER_VERSION = 35
 
 TW, TH = 32, 16          # tile diamond size in base pixels
 HW, HH = TW // 2, TH // 2
@@ -407,6 +407,58 @@ def level_px(lv):
     return 49 + (lv - 15) * 1.7 if lv < 80 else min(230, 159 + (lv - 80) * 0.8)
 
 
+PASTURE = 5                 # kind of FARM tile (aux // 256) with cattle on it
+
+
+def box_sum(a, r):
+    """Sum of a over the (2r+1)-square around each cell."""
+    import numpy as np
+    n, m = a.shape
+    c = np.pad(a.astype(np.float64), ((1, 0), (1, 0))).cumsum(0).cumsum(1)
+    y0, y1 = np.clip(np.arange(n) - r, 0, n), np.clip(np.arange(n) + r + 1, 0, n)
+    x0, x1 = np.clip(np.arange(m) - r, 0, m), np.clip(np.arange(m) + r + 1, 0, m)
+    return c[y1][:, x1] - c[y0][:, x1] - c[y1][:, x0] + c[y0][:, x0]
+
+
+def beach_busy(data):
+    """How popular each beach tile is, 0..1: by the amount of building (and parking)
+    within a few hundred metres.  Dunes, golf bunkers and lone shores come out at 0."""
+    import numpy as np
+    t = np.asarray(data["tiles"])
+    aux = np.asarray(data.get("aux") or np.zeros_like(t))
+    floors = np.where(np.isin(t, list(BUILDING)), np.asarray(data["heights"]), 0)
+    near = box_sum(floors, 18) + 2.0 * box_sum(t == PARKING, 18)
+    wet = box_sum(t == WATER, 8) > 12
+    busy = np.clip((near - 40) / 700, 0, 1) ** 0.7
+    return np.where((t == BEACH) & (aux == 0) & wet, busy, 0.0)
+
+
+def parking_use(data):
+    """For each parking tile: (lot number, cars wanted per space by shops and offices,
+    by homes, by industry, by a beach)."""
+    import numpy as np
+    t, h = np.asarray(data["tiles"]), np.asarray(data["heights"])
+    lots = t == PARKING
+    supply = np.maximum(box_sum(lots, 8) * 12, 12)
+    want = [box_sum(np.where(np.isin(t, kinds), np.maximum(h, 1), 0), 8) * k / supply
+            for kinds, k in (((COM, CIVIC), 5.0), ((RES,), 2.0), ((IND,), 2.5))]
+    want.append(box_sum(beach_busy(data), 10) * 3.0 / supply)
+    ids, todo, out = {}, {(int(x), int(y)) for y, x in np.argwhere(lots)}, []
+    while todo:
+        body, stack = [], [todo.pop()]
+        while stack:
+            x, y = stack.pop()
+            body.append((x, y))
+            for q in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)):
+                if q in todo:
+                    todo.remove(q)
+                    stack.append(q)
+        for q in body:
+            ids[q] = len(out)
+        out.append([round(float(sum(w[y, x] for x, y in body)) / len(body), 3) for w in want])
+    return ids, out
+
+
 # --------------------------------------------------------------- renderer ---
 class CityRenderer:
     def __init__(self, data):
@@ -430,6 +482,8 @@ class CityRenderer:
         self.palm_rng = random.Random(self.name + "palms")
         self.dry = cl.get("dry", 0) if self.season != "snow" else 0     # 1 parched, 2 desert
         self.emitters = []          # (gx, gy, z px, depth limit) of roof vents / chimneys
+        self.spaces = []            # parking spaces (sx, sy, tile x, tile y)
+        self.life = {}              # what City puts on the map when it loads: cars, beach things
         self.surf = []              # (gx, gy, nx, ny) beach shoreline points facing open water
         self.road_lines = []
         self.road_meta = []          # parallel to road_lines: (oneway, lanes)
@@ -533,7 +587,7 @@ class CityRenderer:
             return 0.0
         if t == FOREST:
             return self.palms * 0.15
-        if self.palms >= 0.15 and any(self.tile(x + dx, y + dy) == BEACH
+        if self.palms >= 0.15 and any(self.tile(x + dx, y + dy) == BEACH and not self.auxv(x + dx, y + dy)
                                       for dx in range(-3, 4) for dy in range(-3, 4)):
             return 0.85
         return self.palms
@@ -1217,6 +1271,29 @@ class CityRenderer:
             pygame.draw.line(s, leaf, (a_[0], a_[1] - 1), (b_[0], b_[1] - 1))
         return soil
 
+    def pasture(self, s, x, y, a):
+        """Grazed grass inside a post-and-wire fence (the cattle are drawn live)."""
+        rng = self.rng
+        c = self.sc(rng.choice(DRY_C[1]) if self.dry else rng.choice(((104, 158, 70), (99, 152, 66))))
+        self.diamond(s, x, y, 0, c)
+        self.speckle(s, x, y, 0, [shade(c, 0.86), shade(c, 1.12)], 5)
+        post = (122, 100, 74)
+        for dx, dy, q0, q1 in ((-1, 0, (0, 0), (0, 1)), (0, -1, (0, 0), (1, 0)),
+                               (1, 0, (1, 0), (1, 1)), (0, 1, (0, 1), (1, 1))):
+            nb = self.tile(x + dx, y + dy)
+            if nb == FARM and (self.auxv(x + dx, y + dy) == self.aux[y][x] or
+                               (dx + dy > 0 and self.auxv(x + dx, y + dy) // 256 == PASTURE)):
+                continue
+            inset = 0.06
+            pts = [(x + u + (inset if dx < 0 else -inset if dx > 0 else 0),
+                    y + v + (inset if dy < 0 else -inset if dy > 0 else 0)) for u, v in (q0, q1)]
+            (ax, ay), (bx, by) = self.p(*pts[0]), self.p(*pts[1])
+            pygame.draw.line(s, shade(c, 0.74), (ax, ay), (bx, by))
+            for k in (0.0, 0.33, 0.67):
+                px, py = int(ax + (bx - ax) * k), int(ay + (by - ay) * k)
+                s.fill(post, (px, py - 2, 1, 3))
+        return c
+
     def field(self, s, x, y):
         """Farm field: crop rows (stubble in winter), one look per parcel."""
         kind, a = divmod(self.aux[y][x], 256)
@@ -1224,6 +1301,8 @@ class CityRenderer:
             return self.paddy(s, x, y, a)
         if kind in (2, 3):
             return self.grove(s, x, y, a, kind == 3)
+        if kind == PASTURE:
+            return self.pasture(s, x, y, a)
         looks = self.FIELDS.get(self.season, self.FIELDS["summer"])
         pr = random.Random(a * 7919)
         look = pr.randrange(len(looks))
@@ -1539,7 +1618,7 @@ class CityRenderer:
                 pygame.draw.line(s, shade(rail_c, 0.7), q, (q[0], q[1] + 2))
 
     def parking(self, s, x, y):
-        rng = self.rng
+        """Empty bays; City.park_cars fills them to suit the hour."""
         line_c = (200, 200, 190)
         for d, (u0, v0, u1, v1) in (((1, 0), (1, 0, 1, 1)), ((-1, 0), (0, 0, 0, 1)),
                                     ((0, 1), (0, 1, 1, 1)), ((0, -1), (0, 0, 1, 0))):
@@ -1549,11 +1628,9 @@ class CityRenderer:
             for k in range(7):
                 u = 0.1 + k * 0.13
                 self.line(s, line_c, (x + u, y + row[0]), (x + u, y + row[1]))
-                if k < 6 and rng.random() < 0.6:
+                if k < 6:
                     sx, sy = self.p(x + u + 0.065, y + (row[0] + row[1]) / 2)
-                    col = rng.choice(CAR_COLORS)
-                    s.fill(col, (int(sx) - 1, int(sy) - 2, 3, 2))
-                    s.fill(shade(col, 0.6), (int(sx) - 1, int(sy), 3, 1))
+                    self.spaces.append((int(sx), int(sy), x, y))
 
     def pitch_tile(self, s, x, y):
         a = self.auxv(x, y)
@@ -2364,7 +2441,7 @@ class CityRenderer:
         kind, gx, gy, hm = o
         if kind in ("portal", "buffer"):
             return self.draw_portal(s, depth, kind, hm)
-        if kind in ("umbrella", "towel", "lifeguard"):
+        if kind == "lifeguard":
             return self.beach_thing(s, kind, gx, gy, hm)
         p = self.p
         rng = self.rng
@@ -2466,6 +2543,40 @@ class CityRenderer:
             return (x + u, y + v)
         return (gx, gy)
 
+    def spot(self, gx, gy):
+        sx, sy = self.p(gx, gy, 0)
+        return int(sx), int(sy)
+
+    def list_life(self, s, depth, bare, sunners, sand):
+        """Note the parking spaces and beach spots that are in plain view, with what
+        decides whether each is taken."""
+        ids, lots = parking_use(self.data)
+        rng = random.Random(self.name + "cars")
+        t = self.t
+        n = self.n
+        near = {}                            # distance to the nearest building: those bays fill first
+        for x, y in ids:
+            near[(x, y)] = min((math.hypot(dx, dy) for dx in range(-7, 8) for dy in range(-7, 8)
+                                if 0 <= x + dx < n and 0 <= y + dy < n and t[y + dy][x + dx] in BUILDING), default=9)
+        bays = [[] for _ in lots]
+        for (sx, sy, x, y), c in zip(self.spaces, bare):
+            col, order = rng.randrange(len(CAR_COLORS)), near[(x, y)] * 0.9 + rng.random() * 7
+            # still the colour it was painted, and no road laid across it?
+            seen = s.get_at((sx, sy))[:3] == c and max(abs(a - b) for a, b in zip(c, ASPHALT)) < 12
+            bays[ids[(x, y)]].append((order, sx, sy, col if seen else -1))
+        self.life["lots"] = [[use, round(rng.uniform(0.6, 1.25), 2), [q[1:] for q in sorted(b)]]
+                             for use, b in zip(lots, bays)]
+        out = []
+        for (kind, gx, gy, r, lim), c in zip(sunners, sand):
+            sx, sy = self.spot(gx, gy)
+            top = int(gx) + int(gy) + 1
+            pts = ((sx, sy),) if kind == "towel" else ((sx, sy), (sx - 5, sy - 7), (sx + 5, sy - 7), (sx, sy - 10))
+            if lim < 1 and s.get_at((sx, sy))[:3] == c and \
+                    all(s.get_rect().collidepoint(q) and depth.get_at(q)[0] <= top for q in pts):
+                out.append([kind, round(gx, 3), round(gy, 3), round(r, 3), round(lim, 3)])
+        self.life["beach"] = out             # (already back to front enough: row by row)
+        out.sort(key=lambda o: o[1] + o[2])
+
     # ============================================================ whole map
     def render(self):
         """Returns (image, depth). depth holds x+y+1 of whatever tall thing covers
@@ -2505,30 +2616,31 @@ class CityRenderer:
                 tree_count[key] = tree_count.get(key, 0) + 1
                 o = ["tree", pos[0], pos[1], 0]
             per_tile.setdefault((int(o[1]), int(o[2])), []).append(o)
-        # beach life on dry sand: umbrellas and towels in season, lifeguard towers
-        density = {"summer": 0.45, "spring": 0.1, "autumn": 0.08}.get(self.season, 0)
+        # beach life on dry sand: lifeguard towers here, umbrellas and towels listed for later
+        busy = beach_busy(self.data)
         brng = random.Random(self.name + "beach")
         n = self.n
+        sunners = []                         # (kind, gx, gy, colour number, threshold)
         for y in range(n):
             for x in range(n):
-                if self.t[y][x] != BEACH:
+                if self.t[y][x] != BEACH or busy[y, x] <= 0:
                     continue
                 wet_nb = any(0 <= x + dx < n and 0 <= y + dy < n and self.t[y + dy][x + dx] == WATER
                              for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)))
                 near_sea = any(0 <= x + dx < n and 0 <= y + dy < n and self.t[y + dy][x + dx] == WATER
                                for dx in (-2, 0, 2) for dy in (-2, 0, 2))
-                if near_sea and (x * 7 + y * 13) % 89 == 0:
+                if near_sea and busy[y, x] > 0.25 and (x * 7 + y * 13) % 89 == 0:
                     per_tile.setdefault((x, y), []).append(["lifeguard", x + 0.5, y + 0.5, 0])
                     continue
                 if wet_nb:
                     continue
-                k = density * 2
-                while k > 0:
-                    if brng.random() < min(1, k):
-                        gx, gy = x + brng.uniform(0.15, 0.85), y + brng.uniform(0.15, 0.85)
-                        kind = "umbrella" if brng.random() < 0.6 else "towel"
-                        per_tile.setdefault((x, y), []).append([kind, gx, gy, brng.random()])
-                    k -= 1
+                for _ in range(2):
+                    gx, gy = x + brng.uniform(0.15, 0.85), y + brng.uniform(0.15, 0.85)
+                    kind = "umbrella" if brng.random() < 0.6 else "towel"
+                    # shown while the crowd (0..1) is above this
+                    sunners.append((kind, gx, gy, brng.random(), brng.random() * 1.8 / float(busy[y, x])))
+        bare = [s.get_at((q[0], q[1]))[:3] for q in self.spaces]      # to see what ends up covered
+        sand = [s.get_at(self.spot(gx, gy))[:3] for _, gx, gy, _, _ in sunners]
         for kind, recs in (("portal", self.portal_groups()), ("buffer", self.data.get("buffers", ()))):
             for rec in recs:
                 per_tile.setdefault((int(rec[0]), int(rec[1])), []).append([kind, rec[0], rec[1], rec])
@@ -2575,7 +2687,38 @@ class CityRenderer:
                     self.tree(s, sx, sy, 0.8, tile=(x, y))
                 for o in per_tile.get((x, y), ()):
                     self.draw_object(s, depth, o, x, y)
+        self.list_life(s, depth, bare, sunners, sand)
         return s, depth
+
+
+class BeachPainter:
+    """Just enough of the renderer to draw beach things on a finished picture."""
+    BEACH_COLS = CityRenderer.BEACH_COLS
+    beach_thing = CityRenderer.beach_thing
+    quad = CityRenderer.quad
+
+    def __init__(self, proj):
+        self.p = proj
+
+
+def curve(x, pts):
+    """Piecewise-linear lookup through (x, y) points."""
+    if x <= pts[0][0]:
+        return pts[0][1]
+    for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+        if x <= x1:
+            return y0 + (y1 - y0) * (x - x0) / (x1 - x0)
+    return pts[-1][1]
+
+
+def recent_weather(name):
+    """The last known weather kind at a city, if under two hours old."""
+    try:
+        with open(os.path.join(CACHE_DIR, "weather.json")) as f:
+            hit = json.load(f)[name]
+        return hit["w"][0] if time.time() - hit["t"] < 7200 else None
+    except (OSError, ValueError, KeyError):
+        return None
 
 
 # ------------------------------------------------------------- city model ---
@@ -2616,6 +2759,8 @@ class City:
                 json.dump(r.emitters, f)
             with open(cache.replace(".png", "-surf.json"), "w") as f:
                 json.dump(r.surf, f)
+            with open(cache.replace(".png", "-life.json"), "w") as f:
+                json.dump(r.life, f)
             tmp = cache.replace(".png", f".{os.getpid()}.tmp.png")      # last, and all at once:
             pygame.image.save(self.surface, tmp)                       # its presence means "ready"
             os.replace(tmp, cache)
@@ -2634,6 +2779,11 @@ class City:
                 self.surf = json.load(f)
         except (OSError, ValueError):
             self.surf = []
+        try:
+            with open(cache.replace(".png", "-life.json")) as f:
+                self.life = json.load(f)
+        except (OSError, ValueError):
+            self.life = {}
         self.vents = []
         for gx, gy, z, lim in vents:
             sx, sy = self.proj(gx, gy, z)
@@ -2666,7 +2816,14 @@ class City:
         # buoys: a line of swimming-area buoys off beaches, channel markers by ferry routes
         self.buoys = []                      # (gx, gy, kind)
         last = None
-        for gx, gy, nx, ny in self.surf:
+        busy = beach_busy(self.data)
+        self.busy_sand = {(int(x), int(y)) for y, x in np.argwhere(busy > 0.08)}
+        bathing = box_sum(busy > 0.2, 2) > 0         # swimmers and buoys: off popular beaches only
+        self.bathing = np.array([bool(bathing[min(n - 1, max(0, int(q[1]))), min(n - 1, max(0, int(q[0])))])
+                                 for q in self.surf], dtype=bool)
+        for (gx, gy, nx, ny), ok in zip(self.surf, self.bathing):
+            if not ok:
+                continue
             bx, by = gx + nx * 2.4, gy + ny * 2.4
             if last and math.hypot(bx - last[0], by - last[1]) < 2.2:
                 continue
@@ -2748,6 +2905,100 @@ class City:
                     for ty in range(int(min(a[1], b[1])) - 1, int(max(a[1], b[1])) + 2):
                         if (tx, ty) in self.cover_segs:
                             self.cover_segs[(tx, ty)].append((a, b, ROAD_W[rc] + 0.12))
+
+        self.herds = self.pastures()
+
+    def pastures(self):
+        """Fenced pastures big enough for cattle, as lists of tiles."""
+        n = self.n
+        todo = {(x, y) for y in range(n) for x in range(n)
+                if self.tiles[y][x] == FARM and self.aux[y][x] // 256 == PASTURE}
+        out = []
+        while todo:
+            first = min(todo)
+            todo.remove(first)
+            body, stack, a = [], [first], self.aux[first[1]][first[0]]
+            while stack:
+                x, y = stack.pop()
+                body.append((x, y))
+                for q in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)):
+                    if q in todo and self.aux[q[1]][q[0]] == a:
+                        todo.remove(q)
+                        stack.append(q)
+            if len(body) >= 12:
+                out.append(sorted(body))
+        return out
+
+    def clock(self):
+        """(hour, weekend?) at this city now."""
+        import datetime as _dt
+        t = _dt.datetime.now(_dt.timezone.utc) + \
+            _dt.timedelta(seconds=city_utc_offset(self.name, self.data.get("lon", 0)))
+        h = t.hour + t.minute / 60
+        if Saver.hour_override is not None:
+            h = Saver.hour_override
+        elif Saver.sun_override is not None:             # test pictures: match the light asked for
+            h = 13.0 if Saver.sun_override > 0 else 1.0
+        return h, t.weekday() >= 5
+
+    def park_cars(self):
+        """Fill the parking lots to suit the hour and what stands around them."""
+        h, weekend = self.clock()
+        work = curve(h, ((0, .04), (6, .06), (9, .75), (12, .9), (16, .85), (19, .45), (22, .12), (24, .04)))
+        home = curve(h, ((0, .95), (6, .9), (9, .45), (15, .4), (19, .8), (24, .95)))
+        plant = curve(h, ((0, .12), (6, .3), (8, .9), (15, .85), (18, .25), (24, .12)))
+        if weekend:
+            work, home, plant = work * 0.75, max(home, 0.7), plant * 0.25
+        sun = self.beach_crowd(None)
+        s = self.surface
+        self.parked = 0
+        for (com, res, ind, beach), luck, bays in self.life.get("lots", ()):
+            x = (com * work + res * home + ind * plant + beach * sun) * luck
+            full = 0.94 * (1 - math.exp(-1.15 * x ** 0.6))
+            for sx, sy, col in bays[:int(len(bays) * full + 0.5)]:
+                if col >= 0:
+                    c = CAR_COLORS[col]
+                    s.fill(c, (sx - 1, sy - 2, 3, 2))
+                    s.fill(shade(c, 0.6), (sx - 1, sy, 3, 1))
+                    self.parked += 1
+
+    def beach_crowd(self, weather):
+        """0..1: how good it is to lie on a beach here now: warmth, hour, weather, day."""
+        import datetime as _dt
+        h, weekend = self.clock()
+        cl = self.data.get("climate")
+        if cl:
+            t = cl["t"][_dt.date.today().month - 1]
+            if Saver.season_override == "summer":
+                t = max(cl["t"])
+            elif Saver.season_override in ("winter", "snow"):
+                t = min(cl["t"])
+            warm = curve(t, ((14, 0), (17, .2), (20, .6), (23, 1), (31, 1), (35, .45)))
+        else:
+            warm = {"summer": 0.9, "spring": 0.15, "autumn": 0.1}.get(self.season, 0)
+        day = curve(h, ((7, 0), (9, .15), (11, .8), (13, 1), (16, 1), (18, .45), (20, 0)))
+        sky = {None: 1, "cloudy": 0.5, "fog": 0.2}.get(weather, 0)
+        return warm * day * sky * (1 if weekend else 0.75)
+
+    def set_beach(self, weather):
+        """Put out (or pack up) the umbrellas and towels for this weather."""
+        crowd = self.beach_crowd(weather)
+        if abs(crowd - getattr(self, "_crowd", -1)) < 0.05:
+            return
+        self._crowd = crowd
+        s = self.surface
+        for pos, old in reversed(getattr(self, "_sand", ())):
+            s.blit(old, pos)
+        self._sand = []
+        painter = BeachPainter(self.proj)
+        for kind, gx, gy, r, lim in self.life.get("beach", ()):
+            if lim < crowd:
+                sx, sy = self.proj(gx, gy, 0)
+                box = pygame.Rect(int(sx) - 8, int(sy) - 12, 18, 19).clip(s.get_rect())
+                old = pygame.Surface(box.size, 0, s)     # (subsurface.copy() would blend when put back)
+                old.blit(s, (0, 0), box)
+                self._sand.append((box.topleft, old))
+                painter.beach_thing(s, kind, gx, gy, r)
 
     def under_cover(self, gx, gy):
         c = (int(gx), int(gy))
@@ -3160,6 +3411,121 @@ def fireworks_due(lat, lon, utc_off, when=None):
     if 41 < lat < 51.5 and -5 < lon < 9.7 and ((m, d) == (7, 14) and h == 23 or (m, d) == (7, 15) and h == 0 and mi < 30):
         return True
     return False
+
+
+# cattle: (body, patches, face)
+BREEDS = (((236, 234, 228), (38, 36, 38), (38, 36, 38)),         # black and white
+          ((236, 234, 228), (38, 36, 38), (236, 234, 228)),
+          ((132, 78, 48), (132, 78, 48), (132, 78, 48)),         # brown
+          ((146, 70, 44), (146, 70, 44), (238, 232, 222)),       # red with a white face
+          ((46, 42, 44), (46, 42, 44), (46, 42, 44)),            # black
+          ((190, 138, 88), (226, 206, 178), (206, 160, 112)))    # fawn
+ZEBU = (((214, 206, 194), (196, 186, 172), (186, 176, 162)), ((150, 100, 66), (150, 100, 66), (128, 84, 56)))
+
+
+def herd_sizes(pastures, season):
+    """Pastures with a herd, and how many head: not every field is in use, and many
+    cattle are indoors while there is snow on the ground."""
+    out = []
+    biggest = max(pastures, key=len, default=None)        # always in use
+    share = (0.35 if season == "snow" else 0.7) if len(pastures) > 2 else 1
+    share *= min(1, 800 / (sum(map(len, pastures)) / 9 * share + 1))     # cattle country: spread them out
+    for tiles in pastures:
+        r = random.Random(len(tiles) * 977 + tiles[0][0] * 131 + tiles[0][1])
+        if r.random() > share and tiles is not biggest:
+            continue
+        size = min(16, max(4, int(len(tiles) / r.uniform(7, 14))))
+        out.append((tiles, size))
+    return out
+
+
+class Cow:
+    """Grazes, ambles a few steps now and then, lies down at night."""
+
+    def __init__(self, city, tiles, herd, k, rng):
+        self.city = city
+        self.tiles = set(tiles)
+        r = random.Random(f"{city.name}{tiles[0]}{k}")
+        h = random.Random(f"{city.name}{tiles[0]}")
+        cl = city.data.get("climate")
+        kinds = ZEBU if cl and min(cl["t"]) >= 17 else BREEDS
+        b = h.randrange(len(kinds))
+        if kinds is BREEDS and b < 2:
+            b = r.randrange(2)               # black-and-whites: each a bit different
+        self.coat = kinds[b]
+        self.calf = r.random() < 0.15
+        cx, cy = h.choice(tiles)             # the herd keeps loosely together
+        for _ in range(30):
+            self.gx, self.gy = cx + 0.5 + r.gauss(0, 2.2), cy + 0.5 + r.gauss(0, 2.2)
+            if self.inside(self.gx, self.gy):
+                break
+        else:
+            self.gx, self.gy = cx + r.uniform(0.2, 0.8), cy + r.uniform(0.2, 0.8)
+        self.flip = r.random() < 0.5
+        self.vx = self.vy = 0.0
+        self.head_down = r.random() < 0.7
+        self.wait = r.uniform(0, 12)
+        self.lazy = r.random()
+
+    def inside(self, gx, gy):
+        """In the field and clear of the fence."""
+        return all((int(gx + dx), int(gy + dy)) in self.tiles for dx in (-0.2, 0.2) for dy in (-0.2, 0.2))
+
+    def update(self, dt, saver):
+        if saver.calm:
+            return
+        self.wait -= dt
+        if self.wait <= 0:
+            if (self.vx or self.vy) or random.random() < 0.5 or self.lying(saver):
+                self.vx = self.vy = 0.0
+                self.head_down = random.random() < 0.7
+                self.wait = random.uniform(5, 20)
+            else:
+                a = random.uniform(0, 2 * math.pi)
+                self.vx, self.vy = math.cos(a) * 0.045, math.sin(a) * 0.045
+                self.head_down = False
+                self.flip = self.vx - self.vy < 0
+                self.wait = random.uniform(3, 9)
+        if self.vx or self.vy:
+            nx, ny = self.gx + self.vx * dt, self.gy + self.vy * dt
+            if self.inside(nx, ny):
+                self.gx, self.gy = nx, ny
+            else:
+                self.vx = self.vy = 0.0
+
+    def lying(self, saver):
+        return self.lazy < (0.8 if getattr(saver, "night", 0) > 0.5 else 0.12)
+
+    def draw(self, view, saver, ix, iy):
+        sx, sy = self.city.proj(self.gx, self.gy)
+        x, y = int(sx), int(sy)
+        if not saver.visible(sx, sy):
+            return
+        depth = self.city.depth
+        if not (0 <= x < depth.shape[0] and 3 <= y < depth.shape[1]) or \
+                depth[x, y - 2] > int(self.gx) + int(self.gy) + 1:
+            return
+        body, patch, face = self.coat
+        vx, vy = x - ix, y - iy
+        down = self.lying(saver) and not (self.vx or self.vy)
+        w = 4 if self.calf else 6
+        d = -1 if self.flip else 1           # way it faces
+        left = vx - w // 2
+        top = vy - (3 if down or self.calf else 4)
+        legs = shade(body, 0.55)
+        if not down:
+            step = int(self.gx * 40 + self.gy * 40) % 2 if (self.vx or self.vy) else 0
+            for lx in (left + step, left + w - 1 - step):
+                view.fill(legs, (lx, vy - 1, 1, 2))
+        h = 2 if self.calf else 3
+        view.fill(body, (left, top, w, h))
+        view.fill(shade(body, 0.78), (left, top + h - 1, w, 1))
+        if patch != body:
+            view.fill(patch, (left + 1, top, 2, 2))
+            if not self.calf:
+                view.fill(patch, (left + 4, top + 1, 1, 1))
+        hx = left + w if d > 0 else left - 2
+        view.fill(face, (hx, top + (2 if self.head_down and not down else -1), 2, 2))
 
 
 PEOPLE_CLOTHES = ((200, 60, 50), (50, 80, 160), (230, 230, 226), (40, 40, 44), (220, 180, 60),
@@ -3875,6 +4241,7 @@ def draw_panel(screen, font, lines, scale):
 class Saver:
     sun_override = None     # degrees; set by --sun= for testing
     season_override = None  # set by --season= for testing
+    hour_override = None    # set by --hour= for testing (parked cars, beaches)
     weather_override = None  # set by --weather=rain|snow|clear for testing
     visitor_override = None  # set by --visitor=balloon|blimp|ufo|fireworks for testing
     calm = False             # no people, birds or sky visitors (settings.json "calm": true, or --calm)
@@ -3927,6 +4294,10 @@ class Saver:
         self.flocks = [] if self.calm else [Flock(self, rng) for _ in range(3)]
         self.people_setup()
         _ = self.city.lights      # build the night layer now, not as a hitch on the first dark frame
+        c.park_cars()
+        c.set_beach(None if self.weather_override else recent_weather(c.name))
+        self.cows = [Cow(c, tiles, i, k, rng) for i, (tiles, size) in enumerate(herd_sizes(c.herds, c.season))
+                     for k in range(size)]
         self.weather, self.wx_amount = None, 1
         self.drops = []
         self.next_flash = 0
@@ -3980,6 +4351,10 @@ class Saver:
             return
         with open(path) as f:
             data = json.load(f)
+        try:
+            fetch_weather(data["name"], data["lat"], data["lon"])    # known when the city comes up
+        except Exception:
+            pass                             # offline: do without
         season = ground_season(data)
         base = os.path.splitext(os.path.basename(path))[0]
         cache = os.path.join(CACHE_DIR, f"{base}-v{RENDER_VERSION}-{season}.png")
@@ -4048,6 +4423,8 @@ class Saver:
             m.update(dt)
         self.update_sky_show(dt)
         self.update_people(dt)
+        for cow in self.cows:
+            cow.update(dt, self)
 
     def update_sky_show(self, dt):
         now = time.monotonic()
@@ -4107,6 +4484,7 @@ class Saver:
     def set_weather(self, w):
         kind, amount = w
         self.weather, self.wx_amount = kind, amount
+        self.city.set_beach(kind)
         rng = self.rng
         n = {"rain": 150, "storm": 230, "snow": 360}.get(kind, 0)
         n = int(n * amount)
@@ -4237,7 +4615,7 @@ class Saver:
         for y in range(n):
             for x in range(n):
                 t = c.tiles[y][x]
-                if t in (PLAZA, PARK, BEACH):
+                if t in (PLAZA, PARK) or t == BEACH and (x, y) in c.busy_sand:
                     walk.append((x, y, t))
         self.walk_tiles = walk
         self.walk_set = {(x, y) for x, y, _ in walk}
@@ -4315,8 +4693,8 @@ class Saver:
             self.swimmers = []
         else:
             sx_, sy_ = c.surf_sx, c.surf_sy
-            ons = ((sx_ > ix) & (sx_ < ix + self.vw) & (sy_ > iy) & (sy_ < iy + self.vh)).nonzero()[0]
-            target = min(14, len(ons) // 8)
+            ons = ((sx_ > ix) & (sx_ < ix + self.vw) & (sy_ > iy) & (sy_ < iy + self.vh) & c.bathing).nonzero()[0]
+            target = int(min(14, len(ons) // 8) * min(1, c.beach_crowd(None) * 1.5) + 0.5)
             self.swimmers = [sw for sw in self.swimmers if sw[3] in set(ons.tolist())]
             while len(self.swimmers) < target:
                 i = int(ons[rng.randrange(len(ons))])
@@ -4530,6 +4908,8 @@ class Saver:
         if len(c.surf):
             self.draw_surf(view, now, ix, iy)
         self.draw_buoys(view, now, ix, iy)
+        for cow in self.cows:
+            cow.draw(view, self, ix, iy)
         self.draw_people(view, now, ix, iy)
 
         # boats
@@ -4731,6 +5111,8 @@ def main():
                 Saver.sun_override = float(a[6:])
             if a.startswith("--season="):
                 Saver.season_override = a[9:]
+            if a.startswith("--hour="):
+                Saver.hour_override = float(a[7:])
             if a.startswith("--weather="):
                 Saver.weather_override = a[10:]
             if a.startswith("--visitor="):

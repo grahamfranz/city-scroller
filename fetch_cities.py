@@ -45,7 +45,7 @@ SS = 4              # supersampling for rasterising areas
  CONSTRUCTION, FARM) = range(23)
 
 # kinds of field (aux of a FARM tile = kind * 256 + parcel number)
-ROWS, RICE, ORCHARD, VINES, CROP_UNKNOWN = range(5)
+ROWS, RICE, ORCHARD, VINES, CROP_UNKNOWN, PASTURE = range(6)
 
 # aux values
 SPORT = {"soccer": 1, "american_football": 1, "rugby_union": 1, "rugby_league": 1,
@@ -428,11 +428,18 @@ def bake(osm, bbox, lat, climate=None):
         if lu == "cemetery" or am == "grave_yard":
             return 2, CEMETERY, 0
         if nat in ("beach", "sand"):
-            return 3, BEACH, 0
+            # aux 1 = nobody sunbathes here: dunes, golf bunkers, stony or closed beaches
+            quiet = nat == "sand" or tags.get("access") in ("no", "private") or \
+                tags.get("surface") in ("gravel", "stone", "stones", "pebbles", "pebblestone", "shingle",
+                                        "rock", "rocks", "cobblestone", "sett", "mud")
+            return 3, BEACH, int(quiet)
         if nat in ("wood", "scrub", "heath", "wetland") or lu == "forest":
             return 2, FOREST, 0
+        if lu in ("meadow", "animal_keeping") or lu == "farmland" and \
+                (tags.get("farmland") == "pasture" or tags.get("animal")):
+            return 2, FARM, PASTURE          # (back to plain grass below if it isn't farm country)
         if lei in ("park", "garden", "golf_course", "playground", "nature_reserve", "stadium") or \
-                lu in ("grass", "recreation_ground", "meadow", "village_green", "allotments") or \
+                lu in ("grass", "recreation_ground", "village_green", "allotments") or \
                 nat == "grassland":
             return 2, PARK, 0
         if lu in ("farmland", "orchard", "vineyard", "paddy"):
@@ -585,7 +592,7 @@ def bake(osm, bbox, lat, climate=None):
             if c[WATER] >= 8:
                 base = WATER
             t = base
-            if base in (PITCH, FARM):
+            if base in (PITCH, FARM, BEACH):
                 aux[y, x] = np.bincount(aux_b[y, x]).argmax()
             bc = np.bincount(bld_b[y, x], minlength=6)
             cover[y, x] = bc[1:].sum() / (SS * SS)
@@ -753,6 +760,23 @@ def bake(osm, bbox, lat, climate=None):
     dry = dryness(climate, lat)
     guess = RICE if rice_country(climate, lat, (w + e) / 2) else ROWS
     rural = dry < 2 and any(tags.get("landuse") in ("farmland", "farmyard") for tags, _r, _h, _g in ways)
+    # meadows are grazed where there are farms about (or the map says so) and they
+    # are big enough; a meadow in a city park is just grass
+    grazed = rural or any(tags.get("meadow") == "pasture" or tags.get("farmland") == "pasture"
+                          for tags, _r, _h, _g in ways)
+    meadow = {(int(x), int(y)) for y, x in np.argwhere((grid == FARM) & (aux == PASTURE))}
+    while meadow:
+        body, stack = [], [meadow.pop()]
+        while stack:
+            x, y = stack.pop()
+            body.append((x, y))
+            for q in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)):
+                if q in meadow:
+                    meadow.remove(q)
+                    stack.append(q)
+        if not grazed or len(body) < 20:
+            for x, y in body:
+                grid[y, x], aux[y, x] = PARK, 0
     blank = grid == GRASS
     core = blank.copy()
     for ay, ax in ((0, 1), (0, -1), (1, 0), (-1, 0)):
@@ -788,15 +812,17 @@ def bake(osm, bbox, lat, climate=None):
             if grid[y, x] != FARM:
                 continue
             a = parcel(x, y)
-            kind = int(aux[y, x]) if aux[y, x] <= CROP_UNKNOWN else 0
-            kind = guess if kind == CROP_UNKNOWN else kind
+            kind = int(aux[y, x]) if aux[y, x] <= PASTURE else 0
+            if kind == CROP_UNKNOWN:         # unlabelled: some parcels are grazed, more where it's dry
+                graze = 0 if guess == RICE or dry == 2 else 0.45 if dry else 0.3
+                kind = PASTURE if random.Random(a * 31 + len(ways)).random() < graze else guess
             aux[y, x] = kind * 256 + a
             if kind == ORCHARD:
                 for k in (0.25, 0.75):
                     objects.append(["tree", round(x + k, 2), y + 0.5, 0])
             for qx, qy in ((x + 1, y), (x, y + 1)):
                 if qx < GRID and qy < GRID and grid[qy, qx] == FARM and parcel(qx, qy) != a \
-                        and kind == ROWS and not dry and (a + parcel(qx, qy)) % 2 == 0:
+                        and kind in (ROWS, PASTURE) and not dry and (a + parcel(qx, qy)) % 2 == 0:
                     for k in (0.2, 0.7):
                         if wild.random() < 0.7:
                             gx, gy = (qx, y + k) if qx > x else (x + k, qy)
