@@ -2382,7 +2382,7 @@ def sky(elev):
 
 
 WEATHER_URL = ("https://api.open-meteo.com/v1/forecast?latitude={lat:.3f}&longitude={lon:.3f}"
-               "&current=weather_code,cloud_cover")
+               "&current=weather_code,cloud_cover&timezone=auto")
 WEATHER_TTL = 30 * 60
 
 
@@ -2415,14 +2415,226 @@ def fetch_weather(name, lat, lon):
     req = urllib.request.Request(WEATHER_URL.format(lat=lat, lon=lon),
                                  headers={"User-Agent": "city-scroller-screensaver/1.0"})
     with urllib.request.urlopen(req, timeout=6) as r:
-        cur = json.load(r)["current"]
+        js = json.load(r)
+    cur = js["current"]
     w = weather_from_wmo(cur.get("weather_code"), cur.get("cloud_cover"))
-    cache[name] = {"t": time.time(), "w": list(w), "code": cur.get("weather_code")}
+    cache[name] = {"t": time.time(), "w": list(w), "code": cur.get("weather_code"),
+                   "utc_off": js.get("utc_offset_seconds")}
     tmp = path + ".tmp"
     with open(tmp, "w") as f:
         json.dump(cache, f)
     os.replace(tmp, path)
     return w
+
+
+def city_utc_offset(name, lon):
+    """Seconds east of UTC for the city: from the last weather fetch (Open-Meteo
+    reports the local offset, DST included), else a guess from the longitude."""
+    try:
+        with open(os.path.join(CACHE_DIR, "weather.json")) as f:
+            off = json.load(f).get(name, {}).get("utc_off")
+        if off is not None:
+            return off
+    except (OSError, ValueError):
+        pass
+    return round(lon / 15) * 3600
+
+
+def fireworks_due(lat, lon, utc_off, when=None):
+    """True during a fireworks show at this place: New Year's at local midnight
+    everywhere, July 4th in the US, Bastille Day in France."""
+    import datetime as _dt
+    t = (when or _dt.datetime.now(_dt.timezone.utc)) + _dt.timedelta(seconds=utc_off)
+    m, d, h, mi = t.month, t.day, t.hour, t.minute
+    if (m, d) == (1, 1) and h == 0 and mi < 25:
+        return True
+    if (m, d) == (12, 31) and h == 23 and mi >= 58:
+        return True
+    if 24 < lat < 50 and -125 < lon < -66 and (m, d) == (7, 4) and 21 <= h < 23:
+        return True
+    if 41 < lat < 51.5 and -5 < lon < 9.7 and ((m, d) == (7, 14) and h == 23 or (m, d) == (7, 15) and h == 0 and mi < 30):
+        return True
+    return False
+
+
+def tinted(c, tint):
+    return tuple(a * b // 255 for a, b in zip(c, tint))
+
+
+class Fireworks:
+    """Shells rise from the city and burst into falling, fading sparks."""
+
+    COLS = ((255, 80, 80), (255, 210, 80), (120, 220, 255), (150, 255, 140), (255, 130, 230),
+            (255, 255, 255), (255, 150, 60))
+
+    def __init__(self, saver, rng):
+        self.saver, self.rng = saver, rng
+        self.shells = []
+        self.next = 0.0
+
+    def update(self, dt, now):
+        sv, rng = self.saver, self.rng
+        if now >= self.next:
+            self.next = now + rng.uniform(0.25, 1.4)
+            for _ in range(rng.choice((1, 1, 1, 2, 3))):        # sometimes a volley
+                x = rng.uniform(0.15, 0.85) * sv.vw
+                n = rng.randint(55, 85)
+                sp = rng.uniform(90, 140)
+                self.shells.append({
+                    "t0": now, "x": x, "y0": sv.vh * rng.uniform(0.75, 1.0),
+                    "y1": sv.vh * rng.uniform(0.12, 0.4), "rise": rng.uniform(0.9, 1.4),
+                    "col": rng.choice(self.COLS), "col2": rng.choice(self.COLS),
+                    "parts": [(math.cos(a) * v, math.sin(a) * v) for a, v in
+                              ((rng.uniform(0, 2 * math.pi), sp * rng.uniform(0.6, 1.0)) for _ in range(n))],
+                    "life": rng.uniform(2.4, 3.2)})
+        self.shells = [s for s in self.shells if now - s["t0"] < s["rise"] + s["life"]]
+
+    def draw(self, view, now):
+        add = pygame.BLEND_RGB_ADD
+        for sh in self.shells:
+            a = now - sh["t0"]
+            if a < sh["rise"]:                                  # the rising shell
+                f = a / sh["rise"]
+                y = sh["y0"] + (sh["y1"] - sh["y0"]) * (1 - (1 - f) ** 2)
+                view.fill((200, 170, 120), (int(sh["x"]), int(y), 1, 2), special_flags=add)
+                view.fill((90, 70, 50), (int(sh["x"]), int(y) + 2, 1, 3), special_flags=add)
+                continue
+            b = a - sh["rise"]
+            k = max(0.0, 1 - b / sh["life"]) ** 0.6           # stays bright, fades at the end
+            if b < 0.15:                                        # flash
+                r = int(4 + b * 60)
+                view.fill((110, 100, 80), (int(sh["x"]) - r // 2, int(sh["y1"]) - r // 2, r, r),
+                          special_flags=add)
+            for i, (vx, vy) in enumerate(sh["parts"]):
+                drag = 1 - math.exp(-b * 2.4)                    # sparks slow down, then fall
+                px = sh["x"] + vx * drag / 2.4
+                py = sh["y1"] + vy * drag / 2.4 + 7 * b * b
+                col = sh["col"] if i % 3 else sh["col2"]
+                c = tuple(int(v * k) for v in col)
+                if k > 0.15 or (i + int(now * 20)) % 3:          # twinkle out
+                    sz = 2 if k > 0.45 else 1                      # fresh sparks are fat
+                    view.fill(c, (int(px), int(py), sz, sz), special_flags=add)
+                    if b < 0.9:                                  # short trail behind each spark
+                        for q in (0.025, 0.05):
+                            view.fill(tuple(int(v * (0.55 - q * 6)) for v in c),
+                                      (int(px - vx * q * (1 - drag)), int(py - vy * q * (1 - drag)), 1, 1),
+                                      special_flags=add)
+
+
+class Visitor:
+    """A rare thing in the sky: a hot-air balloon, a blimp, or (at night) a UFO."""
+
+    def __init__(self, saver, rng, kind):
+        self.saver, self.rng, self.kind = saver, rng, kind
+        vw, vh = saver.vw, saver.vh
+        self.done = False
+        self.t = 0.0
+        self.dir = rng.choice((-1, 1))
+        if kind == "balloon":
+            self.x = -30 if self.dir > 0 else vw + 30
+            self.y = vh * rng.uniform(0.15, 0.55)
+            self.speed = rng.uniform(7, 11)
+            cols = ((220, 60, 50), (240, 200, 60), (60, 120, 200), (70, 170, 110), (240, 130, 40),
+                    (150, 80, 180), (240, 240, 236))
+            self.c1, self.c2 = rng.sample(cols, 2)
+        elif kind == "blimp":
+            self.x = -50 if self.dir > 0 else vw + 50
+            self.y = vh * rng.uniform(0.12, 0.45)
+            self.speed = rng.uniform(11, 15)
+        else:   # ufo: swoop in, hover with a beam, zip away
+            self.state = "in"
+            self.sx = rng.choice((-30, vw + 30))
+            self.sy = vh * rng.uniform(0.05, 0.3)
+            self.tx = vw * rng.uniform(0.3, 0.7)
+            self.ty = vh * rng.uniform(0.25, 0.45)
+            self.x, self.y = self.sx, self.sy
+            self.hover = rng.uniform(7, 11)
+
+    def update(self, dt):
+        self.t += dt
+        vw, vh = self.saver.vw, self.saver.vh
+        if self.kind in ("balloon", "blimp"):
+            self.x += self.dir * self.speed * dt
+            if self.kind == "balloon":
+                self.y -= 0.6 * dt                      # slowly gaining height
+            if self.x < -80 or self.x > vw + 80:
+                self.done = True
+            return
+        if self.state == "in":
+            f = min(1.0, self.t / 2.5)
+            e = 1 - (1 - f) ** 3
+            self.x = self.sx + (self.tx - self.sx) * e
+            self.y = self.sy + (self.ty - self.sy) * e
+            if f >= 1:
+                self.state, self.t = "hover", 0.0
+        elif self.state == "hover":
+            self.x = self.tx + math.sin(self.t * 0.9) * 3
+            self.y = self.ty + math.sin(self.t * 1.7) * 1.5
+            if self.t > self.hover:
+                self.state, self.t = "out", 0.0
+                self.ox, self.oy = self.x, self.y
+                a = self.rng.uniform(-2.6, -0.5)        # off and up, fast
+                self.vx, self.vy = math.cos(a) * 700, math.sin(a) * 700
+        else:
+            self.x = self.ox + self.vx * self.t * self.t * 1.5
+            self.y = self.oy + self.vy * self.t * self.t * 1.5
+            if not (-60 < self.x < vw + 60 and -60 < self.y < vh + 60):
+                self.done = True
+
+    def draw(self, view, now, tint, night):
+        x, y = int(self.x), int(self.y)
+        T = lambda c: tinted(c, tint)
+        if self.kind == "balloon":
+            y += int(math.sin(now * 0.8) * 1.5)
+            pygame.draw.ellipse(view, T(self.c1), (x - 10, y - 27, 20, 24))
+            pygame.draw.ellipse(view, T(self.c2), (x - 4, y - 27, 8, 24))
+            pygame.draw.polygon(view, T(self.c1), [(x - 9, y - 9), (x + 9, y - 9), (x + 3, y), (x - 3, y)])
+            pygame.draw.polygon(view, T(self.c2), [(x - 3, y - 9), (x + 3, y - 9), (x + 1, y), (x - 1, y)])
+            pygame.draw.arc(view, T(shade(self.c1, 0.7)), (x - 10, y - 27, 20, 24), -0.9, 0.6, 1)
+            for dx in (-3, 3):
+                pygame.draw.line(view, T((90, 70, 50)), (x + dx, y), (x + dx // 2, y + 4))
+            view.fill(T((130, 90, 50)), (x - 3, y + 4, 6, 4))
+            view.fill(T((100, 68, 40)), (x - 3, y + 7, 6, 1))
+            if (now * 0.7) % 4 < 0.5:                   # burner
+                view.fill((255, 170, 60), (x - 1, y + 1, 2, 3))
+        elif self.kind == "blimp":
+            d = self.dir
+            lit = night > 0.3
+            # at night it's floodlit from below and its own lights: keep it readable
+            tt = tuple(min(255, int(c + (255 - c) * 0.45)) for c in tint) if lit else tint
+            body, belly = tinted((196, 198, 204), tt), tinted((150, 152, 160), tt)
+            pygame.draw.ellipse(view, belly, (x - 36, y - 8, 72, 21))
+            pygame.draw.ellipse(view, body, (x - 36, y - 10, 72, 19))
+            pygame.draw.line(view, tinted((232, 234, 238), tt), (x - 22, y - 7), (x + 18, y - 7))
+            tail = x - d * 30
+            for dy in (-11, 8):
+                pygame.draw.polygon(view, tinted((170, 60, 50), tt),
+                                    [(tail + d * 4, y), (tail - d * 10, y + dy), (tail - d * 5, y)])
+            pygame.draw.polygon(view, tinted((150, 50, 42), tt), [(tail + d * 4, y), (tail - d * 9, y + 1), (tail - d * 4, y - 2)])
+            view.fill(tinted((110, 110, 118), tt), (x - 7, y + 9, 14, 4))                 # gondola
+            if lit:
+                for k in range(5):
+                    view.fill((255, 236, 170), (x - 5 + k * 3, y + 10, 1, 1))
+            if int(now * 1.2) % 2 == 0:
+                view.fill((255, 60, 60), (tail - d * 8, y - 1, 2, 2))
+            if lit and int(now * 1.2 + 0.5) % 2 == 0:
+                view.fill((255, 255, 230), (x + d * 35, y, 2, 1))
+        else:
+            if self.state == "hover":                   # tractor beam
+                k = min(1.0, self.t / 1.0) * min(1.0, (self.hover - self.t) / 0.8)
+                beam = pygame.Surface((40, 70), pygame.SRCALPHA)
+                pygame.draw.polygon(beam, (170, 255, 190, int(70 * max(0, k))),
+                                    [(16, 0), (24, 0), (36, 69), (4, 69)])
+                view.blit(beam, (x - 20, y + 3))
+            pygame.draw.ellipse(view, T((120, 124, 132)), (x - 10, y - 2, 20, 6))
+            pygame.draw.ellipse(view, T((160, 164, 172)), (x - 10, y - 3, 20, 5))
+            pygame.draw.ellipse(view, (150, 230, 220) if night > 0.3 else T((150, 210, 220)), (x - 4, y - 6, 8, 5))
+            for i in range(5):
+                a = now * 4 + i * 2 * math.pi / 5
+                lx, ly = x + math.cos(a) * 8, y + math.sin(a) * 1.5
+                if math.sin(a) > -0.3:
+                    c = ((255, 80, 80), (255, 230, 80), (80, 255, 120), (80, 180, 255), (255, 120, 255))[i]
+                    view.fill(c, (int(lx), int(ly), 1, 1))
 
 
 SEASON_LIGHT = {   # (daylight multiply, haze added) per season
@@ -2929,6 +3141,8 @@ class Saver:
     sun_override = None     # degrees; set by --sun= for testing
     season_override = None  # set by --season= for testing
     weather_override = None  # set by --weather=rain|snow|clear for testing
+    visitor_override = None  # set by --visitor=balloon|blimp|ufo|fireworks for testing
+    VISIT_GAP = (6 * 60, 14 * 60)   # seconds between sky visitors
 
     def __init__(self, screen, scale, city_secs, speed):
         self.screen = screen
@@ -3046,6 +3260,51 @@ class Saver:
             self._wx = None
         for m in self.cars + self.trains + self.boats + self.clouds + self.flocks:
             m.update(dt)
+        self.update_sky_show(dt)
+
+    def update_sky_show(self, dt):
+        now = time.monotonic()
+        if not hasattr(self, "visitor"):
+            self.visitor = None
+            self.fw = Fireworks(self, random.Random())
+            self.fw_on, self.fw_check = False, -1e9
+            self.next_visit = now + random.uniform(*self.VISIT_GAP)
+            ov = self.visitor_override
+            if ov in ("balloon", "blimp", "ufo"):
+                self.visitor = Visitor(self, random.Random(), ov)
+                if ov == "ufo":                      # skip the swoop in snapshots
+                    self.visitor.state, self.visitor.t = "hover", 2.0
+                    self.visitor.x, self.visitor.y = self.visitor.tx, self.visitor.ty
+                else:
+                    self.visitor.x = self.vw * 0.5
+        if now - self.fw_check > 20:
+            self.fw_check = now
+            d = self.city.data
+            self.fw_on = self.visitor_override == "fireworks" or fireworks_due(
+                d["lat"], d["lon"], city_utc_offset(self.city.name, d["lon"]))
+        night = getattr(self, "night", 0)
+        if self.fw_on and night > 0.3 and self.weather in (None, "cloudy"):
+            self.fw.update(dt, now)
+        elif self.fw.shells:
+            self.fw.update(0, now - 1e6)              # clear once the show ends
+        v = self.visitor
+        if v:
+            v.update(dt)
+            if v.done:
+                self.visitor = None
+                self.next_visit = now + random.uniform(*self.VISIT_GAP)
+        elif now > self.next_visit:
+            self.next_visit = now + random.uniform(*self.VISIT_GAP)
+            if self.weather in (None, "cloudy"):
+                rng = random.Random()
+                if night > 0.5:
+                    kind = "ufo" if rng.random() < 0.5 else "blimp"
+                elif getattr(self, "sun_up", True):
+                    kind = "balloon" if rng.random() < 0.55 else "blimp"
+                else:
+                    kind = None
+                if kind:
+                    self.visitor = Visitor(self, rng, kind)
 
     def pick_weather(self, rng):
         """Random fallback: usually clear; now and then rain, or snowfall in cold winters."""
@@ -3456,6 +3715,10 @@ class Saver:
         if self.sun_up and self.weather in (None, "cloudy"):   # birds fly by day, under the clouds
             for fl in self.flocks:
                 fl.draw(view, now, tint)
+        if getattr(self, "visitor", None):
+            self.visitor.draw(view, now, tint, night)
+        if getattr(self, "fw", None) and self.fw.shells:
+            self.fw.draw(view, now)
         for cl in self.clouds:      # clouds last: above the lights, pre-tinted
             view.blit(cl.lit, (int(cl.x - ix), int(cl.y - iy)))
         if self.weather and self.weather != "cloudy":
@@ -3511,6 +3774,8 @@ def main():
                 Saver.season_override = a[9:]
             if a.startswith("--weather="):
                 Saver.weather_override = a[10:]
+            if a.startswith("--visitor="):
+                Saver.visitor_override = a[10:]
         sv = Saver(screen, 2, 1e9, 14)
         if which:
             key = which.lower().replace(" ", "_")

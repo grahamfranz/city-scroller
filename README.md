@@ -28,6 +28,12 @@ thunderstorms) from [Open-Meteo](https://open-meteo.com/) (free, no key; only th
 coordinates are sent, and results are cached for 30 minutes). Offline, it falls back to
 occasional random weather.
 
+Now and then something drifts through the sky: a hot-air balloon or a blimp by day,
+and at night the blimp, or very occasionally a UFO that stops to beam something up.
+There are fireworks at local midnight on New Year's (local time comes from Open-Meteo's
+time zone, with a longitude guess offline), on the 4th of July in US cities and on
+Bastille Day in France.
+
 On battery power the frame rate drops from 30 to 20 fps.
 
 ## Files
@@ -52,6 +58,7 @@ Needs Python 3 with pygame, numpy and Pillow.
 ./cityscroller.py --prerender              # pre-render all cities (avoids a ~1 s pause on first show)
 ./cityscroller.py --snapshot out.png Amsterdam --sun=-12 --season=autumn --weather=rain
                                            # one frame to a PNG; --sun / --season / --weather force them
+                                           # (--visitor=balloon|blimp|ufo|fireworks too)
 ```
 Every bake compares each city with its previous bake and prints a `CHECK` line when a
 number swings by more than 15% (say, building coverage dropping from 65% to 23%), so a
