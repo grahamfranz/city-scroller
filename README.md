@@ -15,6 +15,8 @@ and 45-degree pixel steps), while streets, buildings and quays keep the tile gri
 Beaches get shallows, wet sand and surf rolling in, with umbrellas and towels in season.
 Buildings with no mapped height take after their nearest mapped neighbours, so a
 district keeps its character (Copacabana's towers, Venice's low palazzi) anywhere.
+Tracks that are only covered (by a road, deck or station) stay at ground level and run
+straight through underneath.
 
 Each city is lit for its real time of day: the sun's position is worked out from the
 city's latitude/longitude and the current date and time, so you get daylight, a golden

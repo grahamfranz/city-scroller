@@ -40,7 +40,7 @@ import pygame  # noqa: E402
 
 DATA_DIR = os.path.expanduser("~/.local/share/city-scroller/cities")
 CACHE_DIR = os.path.expanduser("~/.cache/city-scroller")
-RENDER_VERSION = 29
+RENDER_VERSION = 30
 
 TW, TH = 32, 16          # tile diamond size in base pixels
 HW, HH = TW // 2, TH // 2
@@ -2251,6 +2251,43 @@ class City:
                 if rec[4] == k and i is not None and len(graph[1][i]) == 1:
                     found.append(i)
             self.portal_nodes[k] = found
+        # each mouth leads to the one ahead that faces it (nearest, least sideways)
+        self.portal_exit = {}
+        for k, graph in (("road", self.road_graph), ("rail", self.rail_graph)):
+            nodes, adj = graph
+            info = []
+            for i in self.portal_nodes[k]:
+                (ex, ey), (bx, by) = nodes[i], nodes[adj[i][0]]
+                L = math.hypot(ex - bx, ey - by) or 1
+                info.append((i, ex, ey, (ex - bx) / L, (ey - by) / L))
+            for i, ex, ey, dx, dy in info:
+                best = None
+                for j, ox, oy, qx, qy in info:
+                    ahead = (ox - ex) * dx + (oy - ey) * dy
+                    if j == i or ahead <= 0 or dx * qx + dy * qy > -0.3:
+                        continue
+                    cost = ahead + 3 * abs(-(ox - ex) * dy + (oy - ey) * dx)
+                    if best is None or cost < best[0]:
+                        best = (cost, j)
+                if best:
+                    self.portal_exit[(k, i)] = best[1]
+        # tracks with a road or building standing over them: trains pass underneath
+        self.covered = {tuple(c) for c in self.data.get("covered", ())}
+        self.cover_segs = {c: [] for c in self.covered}
+        for rc, pts in self.data.get("roads") or []:
+            for a, b in zip(pts, pts[1:]):
+                for tx in range(int(min(a[0], b[0])) - 1, int(max(a[0], b[0])) + 2):
+                    for ty in range(int(min(a[1], b[1])) - 1, int(max(a[1], b[1])) + 2):
+                        if (tx, ty) in self.cover_segs:
+                            self.cover_segs[(tx, ty)].append((a, b, ROAD_W[rc] + 0.12))
+
+    def under_cover(self, gx, gy):
+        c = (int(gx), int(gy))
+        if c not in self.covered:
+            return False
+        if self.tiles[c[1]][c[0]] != ROAD:
+            return True
+        return any(seg_dist(gx, gy, a, b) < w for a, b, w in self.cover_segs[c])
 
     @property
     def lights(self):
@@ -2818,7 +2855,8 @@ class GraphMover:
         self.b = rng.choice(self.adj[self.a])
         self.t = rng.random() * self.seg_len()
         self.g = self.nodes[self.a]
-        self.portals = city.portal_nodes.get("road" if graph is city.road_graph else "rail", [])
+        self.net_kind = "road" if graph is city.road_graph else "rail"
+        self.portals = city.portal_nodes.get(self.net_kind, [])
         self.portal_set = set(self.portals)
 
     def seg_len(self):
@@ -2845,7 +2883,9 @@ class GraphMover:
             self.t -= L
             if self.b in self.portal_set and len(self.portals) > 1:
                 # into the tunnel... and out of another one
-                q = self.rng.choice([o for o in self.portals if o != self.b])
+                q = self.city.portal_exit.get((self.net_kind, self.b))
+                if q is None:
+                    q = self.rng.choice([o for o in self.portals if o != self.b])
                 self.a, self.b = q, self.adj[q][0]
                 self.t = 0
                 self.through_tunnel()
@@ -2873,7 +2913,7 @@ class GraphMover:
             d = L - self.t
         if self.a in self.portal_set:
             d = min(d, self.t)
-        self.hidden = d < self.HIDE
+        self.hidden = d < self.HIDE or (self.net_kind == "rail" and self.city.under_cover(gx, gy))
         if d < self.RAMP:
             z -= 5 * (1 - d / self.RAMP)
         return self.city.proj(gx, gy, z), (dx, dy)

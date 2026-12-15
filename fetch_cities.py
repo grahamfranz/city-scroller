@@ -563,6 +563,14 @@ def bake(osm, bbox, lat):
     def underground(tags):
         return tags.get("tunnel") in ("yes", "building_passage") or tags.get("layer", "0").startswith("-")
 
+    def rail_under(tags):
+        """Really underground.  Tracks merely covered by a road, deck or station
+        (covered=yes, no negative layer) are ordinary tracks with things on top."""
+        return tags.get("tunnel") == "yes" and not rail_covered(tags)
+
+    def rail_covered(tags):
+        return tags.get("covered") == "yes" and not tags.get("layer", "0").startswith("-")
+
     # where do visible lines end?  at a tunnel (draw a portal), or nowhere (rail: buffer stop)
     pkey = lambda p: (round(p["lat"], 7), round(p["lon"], 7))
     vis_cnt = {"road": {}, "rail": {}}
@@ -571,7 +579,7 @@ def bake(osm, bbox, lat):
         if road_class(tags):
             k, under = "road", underground(tags)
         elif tags.get("railway") in RAILS and "highway" not in tags:
-            k, under = "rail", tags.get("tunnel") == "yes"
+            k, under = "rail", rail_under(tags)
         else:
             continue
         for g in geoms:
@@ -629,9 +637,11 @@ def bake(osm, bbox, lat):
         grid[y, x] = ROAD
         aux[y, x] = rc | (BRIDGE_FLAG if bridge else 0)
         bids[y, x] = 0
+    covered = set()        # tiles where something stands over the tracks
     for tags, rings, _h, geoms in ways:
-        if tags.get("railway") not in RAILS or "highway" in tags or tags.get("tunnel") == "yes":
+        if tags.get("railway") not in RAILS or "highway" in tags or rail_under(tags):
             continue
+        cov = rail_covered(tags)
         br = tags.get("bridge") not in (None, "no")
         for g in geoms:
             line_ends("rail", g, 0)
@@ -639,6 +649,9 @@ def bake(osm, bbox, lat):
             if len(pts) > 1:
                 rail_lines.append([[round(a, 2), round(b, 2)] for a, b in pts])
             for (x, y) in line_tiles(pts):
+                if cov and (grid[y, x] == ROAD or bids[y, x]):
+                    covered.add((int(x), int(y)))
+                    continue      # keep the road / station above the tracks
                 if grid[y, x] == ROAD:
                     continue      # level crossing: keep the road
                 base = grid[y, x]
@@ -740,7 +753,7 @@ def bake(osm, bbox, lat):
     return {"tiles": grid, "aux": aux, "heights": heights, "bids": new_bids,
             "buildings": blist, "objects": objects, "ferries": ferries,
             "roads": road_lines, "road_meta": road_meta, "rails": rail_lines,
-            "portals": portals, "buffers": buffers,
+            "portals": portals, "covered": sorted(covered), "buffers": buffers,
             "water_hr": base64.b64encode(water_hr.tobytes()).decode(), "water_ss": SS}
 
 
