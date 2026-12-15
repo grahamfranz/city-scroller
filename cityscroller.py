@@ -40,7 +40,7 @@ import pygame  # noqa: E402
 
 DATA_DIR = os.path.expanduser("~/.local/share/city-scroller/cities")
 CACHE_DIR = os.path.expanduser("~/.cache/city-scroller")
-RENDER_VERSION = 35
+RENDER_VERSION = 36
 
 TW, TH = 32, 16          # tile diamond size in base pixels
 HW, HH = TW // 2, TH // 2
@@ -420,27 +420,51 @@ def box_sum(a, r):
     return c[y1][:, x1] - c[y0][:, x1] - c[y1][:, x0] + c[y0][:, x0]
 
 
+def floor_map(data):
+    """Floors on each building tile.  Most buildings have no height on the map: those
+    count like their neighbours with one, else like a typical building of their kind."""
+    import numpy as np
+    t = np.asarray(data["tiles"])
+    h = np.asarray(data["heights"], dtype=np.float64)
+    built = np.isin(t, list(BUILDING))
+    known = built & (h > 0)
+    k = box_sum(known, 8)
+    near = box_sum(np.where(known, h, 0), 8) / np.maximum(k, 1)
+    packed = box_sum(built, 3) > 24
+    typical = np.select([t == RES, t == COM, t == IND], [np.where(packed, 4.5, 2.2), 4.5, 2.0], 3.0)
+    return np.where(known, h, np.where(built, np.where((k >= 10) & (t != IND), near, typical), 0))
+
+
 def beach_busy(data):
     """How popular each beach tile is, 0..1: by the amount of building (and parking)
     within a few hundred metres.  Dunes, golf bunkers and lone shores come out at 0."""
     import numpy as np
     t = np.asarray(data["tiles"])
     aux = np.asarray(data.get("aux") or np.zeros_like(t))
-    floors = np.where(np.isin(t, list(BUILDING)), np.asarray(data["heights"]), 0)
-    near = box_sum(floors, 18) + 2.0 * box_sum(t == PARKING, 18)
+    near = box_sum(floor_map(data), 18) + 2.0 * box_sum(t == PARKING, 18)
     wet = box_sum(t == WATER, 8) > 12
-    busy = np.clip((near - 40) / 700, 0, 1) ** 0.7
+    busy = np.clip((near - 60) / 1700, 0, 1) ** 0.7
     return np.where((t == BEACH) & (aux == 0) & wet, busy, 0.0)
+
+
+def built_up(data):
+    """0 (open country) .. 1 (dense city) for each tile: floors of building within 160 m."""
+    import numpy as np
+    return np.clip(box_sum(floor_map(data), 8) / 450, 0, 1) ** 0.8
+
+
+# cars per tile length on (small, main, trunk) roads: through traffic, and more where it's built up
+TRAFFIC = {1: (0.006, 0.12), 2: (0.035, 0.15), 3: (0.14, 0.12)}
 
 
 def parking_use(data):
     """For each parking tile: (lot number, cars wanted per space by shops and offices,
     by homes, by industry, by a beach)."""
     import numpy as np
-    t, h = np.asarray(data["tiles"]), np.asarray(data["heights"])
+    t, h = np.asarray(data["tiles"]), floor_map(data)
     lots = t == PARKING
     supply = np.maximum(box_sum(lots, 8) * 12, 12)
-    want = [box_sum(np.where(np.isin(t, kinds), np.maximum(h, 1), 0), 8) * k / supply
+    want = [box_sum(np.where(np.isin(t, kinds), h, 0), 8) * k / supply
             for kinds, k in (((COM, CIVIC), 5.0), ((RES,), 2.0), ((IND,), 2.5))]
     want.append(box_sum(beach_busy(data), 10) * 3.0 / supply)
     ids, todo, out = {}, {(int(x), int(y)) for y, x in np.argwhere(lots)}, []
@@ -2452,11 +2476,10 @@ class CityRenderer:
         if kind == "fountain":
             sx, sy = p(gx, gy)
             sx, sy = int(sx), int(sy)
-            pygame.draw.ellipse(s, (180, 180, 176), (sx - 5, sy - 3, 10, 6))
-            pygame.draw.ellipse(s, (90, 180, 220), (sx - 4, sy - 2, 8, 4))
-            for k in range(4):
-                s.set_at((sx + rng.randint(-1, 1), sy - 3 - k), (220, 240, 255))
-            return
+            if not hm:                       # (hm: size of one that has its own pool tiles)
+                pygame.draw.ellipse(s, (180, 180, 176), (sx - 5, sy - 3, 10, 6))
+                pygame.draw.ellipse(s, (90, 180, 220), (sx - 4, sy - 2, 8, 4))
+            return                           # the water is drawn live
         hpx = level_px(hm / 3.2)
         pad = 70 if kind == "crane" else 10
 
@@ -2907,6 +2930,47 @@ class City:
                             self.cover_segs[(tx, ty)].append((a, b, ROAD_W[rc] + 0.12))
 
         self.herds = self.pastures()
+        # fountains in plain view: (sx, sy, jet height in px); shut off while there is snow
+        self.fountains = []
+        for o in self.data.get("objects", ()) if self.season != "snow" else ():
+            if o[0] == "fountain":
+                sx, sy = (int(v) for v in self.proj(o[1], o[2]))
+                if 0 <= sx < self.depth.shape[0] and 0 <= sy < self.depth.shape[1] and \
+                        self.depth[sx, sy] <= int(o[1]) + int(o[2]) + 1:
+                    self.fountains.append((sx, sy, 7 + min(7, 2 * int(o[3]))))
+        # how busy each stretch of road is, by its class and surroundings
+        busy = built_up(self.data)
+        index = {q: i for i, q in enumerate(self.road_graph[0])}
+        self.traffic = {}                    # (node, node) -> cars per tile
+        for rc, pts in self.data.get("roads") or []:
+            for pc in clip_polyline(pts, n):
+                ids = [index[(round(q[0], 2), round(q[1], 2))] for q in pc]
+                for i, j in zip(ids, ids[1:]):
+                    if i != j:
+                        mx = (self.road_graph[0][i][0] + self.road_graph[0][j][0]) / 2
+                        my = (self.road_graph[0][i][1] + self.road_graph[0][j][1]) / 2
+                        through, local = TRAFFIC.get(rc, TRAFFIC[1])
+                        b = float(busy[min(n - 1, max(0, int(my))), min(n - 1, max(0, int(mx)))])
+                        self.traffic[(i, j)] = self.traffic[(j, i)] = through + local * b
+
+    def place_cars(self, rng):
+        """Cars for this hour, spread over the roads by how busy each one is."""
+        h, weekend = self.clock()
+        k = curve(h, ((0, .35), (3, .22), (5, .3), (8, 1), (10, .8), (15, .85), (17, 1), (20, .6), (24, .3)))
+        if weekend:
+            k = min(k, 0.75)
+        nodes = self.road_graph[0]
+        segs = [q for q in self.traffic if q[0] < q[1]]
+        load = [self.traffic[q] * math.hypot(nodes[q[0]][0] - nodes[q[1]][0], nodes[q[0]][1] - nodes[q[1]][1])
+                for q in segs]
+        count = min(600, int(sum(load) * k + 0.5))
+        cars = []
+        for a, b in (rng.choices(segs, load, k=count) if count else ()):
+            car = GraphMover(self, self.road_graph, rng, rng.uniform(0.9, 1.7), 0.11)
+            car.a, car.b = (a, b) if rng.random() < 0.5 else (b, a)
+            car.t = rng.random() * car.seg_len()
+            cars.append(car)
+        return cars
 
     def pastures(self):
         """Fenced pastures big enough for cattle, as lists of tiles."""
@@ -2954,7 +3018,7 @@ class City:
         self.parked = 0
         for (com, res, ind, beach), luck, bays in self.life.get("lots", ()):
             x = (com * work + res * home + ind * plant + beach * sun) * luck
-            full = 0.94 * (1 - math.exp(-1.15 * x ** 0.6))
+            full = 0.94 * (1 - math.exp(-0.55 * x ** 0.6))
             for sx, sy, col in bays[:int(len(bays) * full + 0.5)]:
                 if col >= 0:
                     c = CAR_COLORS[col]
@@ -3775,6 +3839,17 @@ class GraphMover:
     def choose(self, cur, prev):
         opts = self.adj[cur]
         fwd = [o for o in opts if o != prev] or opts
+        if len(fwd) > 1 and self.net_kind == "road":
+            # straight on is likeliest, and busy roads draw more cars than quiet ones
+            # (which also keeps the traffic spread the way place_cars put it)
+            (px, py), (cx, cy) = self.nodes[prev], self.nodes[cur]
+            hx, hy = cx - px, cy - py
+            w = []
+            for o in fwd:
+                ox, oy = self.nodes[o][0] - cx, self.nodes[o][1] - cy
+                ahead = (hx * ox + hy * oy) / ((math.hypot(hx, hy) * math.hypot(ox, oy)) or 1)
+                w.append(self.city.traffic.get((cur, o), 0.01) * (3 if ahead > 0.7 else 1 if ahead > -0.7 else 0.1))
+            return self.rng.choices(fwd, w)[0]
         if len(fwd) > 1 and self.rng.random() < 0.7:
             (px, py), (cx, cy) = self.nodes[prev], self.nodes[cur]
             hx, hy = cx - px, cy - py
@@ -4269,8 +4344,7 @@ class Saver:
         c, rng = self.city, self.rng
         rn, ra = c.road_graph
         if any(ra):
-            self.cars = [GraphMover(c, c.road_graph, rng, rng.uniform(0.9, 1.7), 0.11)
-                         for _ in range(min(500, len(rn) // 3))]
+            self.cars = c.place_cars(rng)
         elif c.roads:
             self.cars = [Mover(c, c.roads, rng, rng.uniform(0.8, 1.6)) for _ in range(min(500, len(c.roads) // 4))]
         else:
@@ -4703,6 +4777,25 @@ class Saver:
                 self.swimmers.append([gx + nx * d + rng.uniform(-0.3, 0.3), gy + ny * d + rng.uniform(-0.3, 0.3),
                                       rng.choice(PEOPLE_SKIN), i, rng.uniform(0, 6)])
 
+    def draw_fountains(self, view, now, ix, iy):
+        """Jets of water: drops thrown up and out, a function of time only."""
+        now %= 3600
+        for n, (sx, sy, top) in enumerate(self.city.fountains):
+            if not self.visible(sx, sy, 16):
+                continue
+            x, y = sx - ix, sy - iy
+            h = top * (0.85 + 0.15 * math.sin(now * 1.3 + n))        # the jet breathes a little
+            ring = (now * 1.1 + n * 0.37) % 1.0                      # ripple in the basin
+            r = 1 + int(ring * 3)
+            for dx in (-r, r):
+                view.fill((150, 212, 238), (x + dx, y, 1, 1))
+            view.fill((206, 232, 248), (x, int(y - h * 0.75), 1, int(h * 0.75)))
+            for k in range(10):
+                ph = (now * 0.9 + k * 0.1 + n * 0.13) % 1.0          # 0 leaves the nozzle, 1 lands
+                side = ((k * 7 + n) % 5 - 2) * top * 0.22
+                px, py = x + side * ph, y - 4 * h * ph * (1 - ph)
+                view.fill((246, 251, 255) if k % 2 else (190, 226, 246), (int(px), int(py), 1, 1))
+
     def draw_people(self, view, now, ix, iy):
         if not getattr(self, "people", None) and not getattr(self, "swimmers", None):
             return
@@ -4910,6 +5003,7 @@ class Saver:
         self.draw_buoys(view, now, ix, iy)
         for cow in self.cows:
             cow.draw(view, self, ix, iy)
+        self.draw_fountains(view, now, ix, iy)
         self.draw_people(view, now, ix, iy)
 
         # boats

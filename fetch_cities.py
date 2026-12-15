@@ -848,6 +848,15 @@ def bake(osm, bbox, lat, climate=None):
         elif mm in defaults:
             objects.append([mm, round(gx, 2), round(gy, 2), h or defaults[mm]])
     for tags, rings, _h, geoms in ways:
+        if tags.get("amenity") == "fountain" and rings:      # mapped by outline: jet in the middle
+            pts = [tproj(p) for p in geoms[0]]
+            xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+            gx, gy = (min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2
+            if inside(gx, gy) and grid[int(gy), int(gx)] not in (RES, COM, IND, CIVIC) and \
+                    not any(o[0] == "fountain" and math.hypot(o[1] - gx, o[2] - gy) < 0.7 for o in objects):
+                pool = grid[int(gy), int(gx)] == POOL
+                across = max(1, round(math.hypot(max(xs) - min(xs), max(ys) - min(ys)))) if pool else 0
+                objects.append(["fountain", round(gx, 2), round(gy, 2), across])
         mm = tags.get("man_made")
         if mm in defaults or mm == "tower":
             if mm == "tower" and tags.get("tower:type") not in (None, "communication", "observation",

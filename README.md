@@ -27,7 +27,8 @@ Palms grow where winters are warm: mostly in hot deserts and along tropical beac
 Cattle graze on mapped pasture and meadow in farm country, and on some of the unlabelled
 fields. Parking lots fill according to the buildings around them and the local hour;
 umbrellas come out on beaches near built-up places when it is warm, dry and daytime there.
-These are estimates: nothing live says how full a real lot or beach is.
+Road traffic follows the size of the road, how built-up its surroundings are and the hour.
+These are estimates: nothing live says how full a real lot, road or beach is.
 
 Private places: list them in `~/.config/city-scroller/cities.txt` (same format as
 `cities.txt`) and run `./fetch_cities.py`. That file and the map data stay outside the repo.
