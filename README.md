@@ -15,6 +15,9 @@ and 45-degree pixel steps), while streets, buildings and quays keep the tile gri
 Beaches get shallows, wet sand and surf rolling in, with umbrellas and towels in season.
 Buildings with no mapped height take after their nearest mapped neighbours, so a
 district keeps its character (Copacabana's towers, Venice's low palazzi) anywhere.
+Roads that cross over other roads or railways rise on overpasses, with ramps either side.
+Farmland gets crop rows that change with the season; large areas the map leaves blank
+become fields too where there is mapped farmland nearby, or rough meadow elsewhere.
 Tracks that are only covered (by a road, deck or station) stay at ground level and run
 straight through underneath.
 

@@ -40,7 +40,7 @@ import pygame  # noqa: E402
 
 DATA_DIR = os.path.expanduser("~/.local/share/city-scroller/cities")
 CACHE_DIR = os.path.expanduser("~/.cache/city-scroller")
-RENDER_VERSION = 30
+RENDER_VERSION = 32
 
 TW, TH = 32, 16          # tile diamond size in base pixels
 HW, HH = TW // 2, TH // 2
@@ -51,7 +51,7 @@ BRIDGE_Z = 6
 
 (GRASS, WATER, PARK, FOREST, ROAD, HIGHWAY, RAIL, RES, COM, IND, CIVIC,
  LU_RES, LU_COM, LU_IND, BEACH, PLAZA, PARKING, PITCH, POOL, PIER, CEMETERY,
- CONSTRUCTION) = range(22)
+ CONSTRUCTION, FARM) = range(23)
 BUILDING = {RES, COM, IND, CIVIC}
 ROADLIKE = {ROAD, HIGHWAY}
 WATERY = {WATER}
@@ -183,6 +183,220 @@ def junctions(road_lines):
     return {k: tuple(v) for k, v in deg.items() if v[0] >= 3}
 
 
+OVER_H = 7            # px a road rises to pass over another road or railway
+OVER_SLOPE = 2.4      # px per tile on the approaches
+
+
+class Overpasses:
+    """Heights of roads that cross over other roads or railways.
+
+    Groups of connected road bridges that cross something lower are lifted; the
+    streets leading to them ramp down to the ground.  (Bridges over water are drawn
+    separately, at street level, and are left alone here.)
+    prof: {(a, b): [(t, z), ...]} height along each raised segment, both ways round
+    pieces: {(tile x, y): [piece, ...]} short raised stretches, for drawing / hiding"""
+
+    def __init__(self, data):
+        import heapq
+        n = data["grid"]
+        tiles, aux = data["tiles"], data.get("aux")
+        key = lambda q: (round(q[0], 2), round(q[1], 2))
+        roads = data.get("roads") or []
+        layers = data.get("road_layer") or [0] * len(roads)
+        metas = data.get("road_meta") or [[0, 0]] * len(roads)
+        rails = data.get("rails") or []
+        rlayers = data.get("rail_layer") or [0] * len(rails)
+        self.prof, self.pieces, self.zn = {}, {}, {}
+        if not any(layers):
+            return
+        lines = []                                        # (rc, pts, layer, meta)
+        for (rc, pts), l, m in zip(roads, layers, metas):
+            for pc in clip_polyline(pts, n):
+                lines.append((rc, [key(q) for q in pc], l, m))
+        segs, grid = [], {}                               # (a, b, half width, layer, line no.)
+        for i, (rc, pts, l, _m) in enumerate(lines):
+            for a, b in zip(pts, pts[1:]):
+                segs.append((a, b, ROAD_W[rc], l, i))
+        for pts, l in zip(rails, rlayers):
+            for pc in clip_polyline(pts, n):
+                pc = [key(q) for q in pc]
+                for a, b in zip(pc, pc[1:]):
+                    segs.append((a, b, 0.2, l, -1))
+
+        def cells(a, b):
+            return [(x, y) for x in range(int(min(a[0], b[0])), int(max(a[0], b[0])) + 1)
+                    for y in range(int(min(a[1], b[1])), int(max(a[1], b[1])) + 1)]
+        for k, sg in enumerate(segs):
+            for c in cells(sg[0], sg[1]):
+                grid.setdefault(c, []).append(k)
+        # what does each bridge line cross?
+        crossed = {}                                      # line -> [lower segment numbers]
+        for k, (a, b, _w, l, i) in enumerate(segs):
+            if i < 0 or not l:
+                continue
+            seen = set()
+            for c in cells(a, b):
+                for j in grid[c]:
+                    if j in seen or segs[j][3] >= l:
+                        continue
+                    seen.add(j)
+                    c_, d_ = segs[j][:2]
+                    if {a, b} & {c_, d_}:
+                        continue
+                    rx, ry, sx, sy = b[0] - a[0], b[1] - a[1], d_[0] - c_[0], d_[1] - c_[1]
+                    den = rx * sy - ry * sx
+                    if abs(den) < 1e-9:
+                        continue
+                    t = ((c_[0] - a[0]) * sy - (c_[1] - a[1]) * sx) / den
+                    u = ((c_[0] - a[0]) * ry - (c_[1] - a[1]) * rx) / den
+                    if 0 <= t <= 1 and 0 <= u <= 1:
+                        crossed.setdefault(i, []).append(j)
+        # connected bridge lines rise together
+        parent = {i: i for i, ln in enumerate(lines) if ln[2]}
+
+        def find(i):
+            while parent[i] != i:
+                parent[i] = parent[parent[i]]
+                i = parent[i]
+            return i
+        at = {}
+        for i in parent:
+            for q in lines[i][1]:
+                if q in at:
+                    parent[find(i)] = find(at[q])
+                at[q] = i
+        groups = {}
+        for i in parent:
+            groups.setdefault(find(i), []).append(i)
+
+        def wet(q):
+            x, y = min(n - 1, int(q[0])), min(n - 1, int(q[1]))
+            return tiles[y][x] == WATER or (tiles[y][x] == ROAD and aux and aux[y][x] & BRIDGE_FLAG)
+
+        def along(a, b, step=0.3):
+            k = max(1, int(math.ceil(math.hypot(b[0] - a[0], b[1] - a[1]) / step)))
+            return [(a[0] + (b[0] - a[0]) * j / k, a[1] + (b[1] - a[1]) * j / k) for j in range(k + 1)]
+        level = {}
+        for g, members in sorted(groups.items(), key=lambda kv: max(lines[i][2] for i in kv[1])):
+            low = [j for i in members for j in crossed.get(i, ())]
+            if not low or any(wet(q) for i in members for a, b in zip(lines[i][1], lines[i][1][1:])
+                              for q in along(a, b)):
+                continue
+            below = max((level.get(find(segs[j][4]), 0) for j in low
+                         if segs[j][4] in parent and find(segs[j][4]) != g), default=0)
+            level[g] = min(2, 1 + below)
+        # node heights: full height on the bridges, ramping down along the streets
+        adj = {}
+        for i, (rc, pts, l, _m) in enumerate(lines):
+            for a, b in zip(pts, pts[1:]):
+                L = math.hypot(b[0] - a[0], b[1] - a[1])
+                adj.setdefault(a, []).append((b, L))
+                adj.setdefault(b, []).append((a, L))
+        while True:
+            zn, src, heap = {}, {}, []
+            for g, lv in level.items():
+                for i in groups[g]:
+                    for q in lines[i][1]:
+                        if zn.get(q, 0) < lv * OVER_H:
+                            zn[q], src[q] = lv * OVER_H, g
+            heap = [(-z, q) for q, z in zn.items()]
+            heapq.heapify(heap)
+            bad = set()
+            while heap:
+                z, q = heapq.heappop(heap)
+                z = -z
+                if z < zn.get(q, 0):
+                    continue
+                for o, L in adj.get(q, ()):
+                    reach = min(1.0, z / OVER_SLOPE / (L or 1e-6))
+                    e = (q[0] + (o[0] - q[0]) * reach, q[1] + (o[1] - q[1]) * reach)
+                    if any(wet(v) for v in along(q, e)):
+                        bad.add(src[q])        # no room to come down before a water bridge
+                    z2 = z - L * OVER_SLOPE
+                    if z2 > 0.01 and z2 > zn.get(o, 0):
+                        zn[o], src[o] = z2, src[q]
+                        heapq.heappush(heap, (-z2, o))
+            if not bad:
+                break
+            for g in bad:
+                level.pop(g, None)
+        self.zn = zn
+        # edge directions at shared points, so neighbouring pieces join without gaps
+        dirs = {}
+        for i, (rc, pts, l, (ow, lanes)) in enumerate(lines):
+            lifted = l and find(i) in level
+            top = level[find(i)] * OVER_H if lifted else 0
+            dist = 0.0
+            for a, b in zip(pts, pts[1:]):
+                L = math.hypot(b[0] - a[0], b[1] - a[1])
+                za, zb = zn.get(a, 0), zn.get(b, 0)
+                if L < 1e-6 or (za <= 0 and zb <= 0):
+                    dist += L
+                    continue
+                k = max(1, int(math.ceil(L / 0.2)))
+                prof = []
+                for j in range(k + 1):
+                    t = j / k
+                    z = top if lifted else max(0.0, za - t * L * OVER_SLOPE, zb - (1 - t) * L * OVER_SLOPE)
+                    prof.append((t, z))
+                self.prof[(a, b)] = prof
+                self.prof[(b, a)] = [(1 - t, z) for t, z in reversed(prof)]
+                low = [segs[j] for j in crossed.get(i, ())] if lifted else []
+                d = ((b[0] - a[0]) / L, (b[1] - a[1]) / L)
+                for (t0, z0), (t1, z1) in zip(prof, prof[1:]):
+                    if z0 <= 0 and z1 <= 0:
+                        continue
+                    q0 = (a[0] + (b[0] - a[0]) * t0, a[1] + (b[1] - a[1]) * t0)
+                    q1 = (a[0] + (b[0] - a[0]) * t1, a[1] + (b[1] - a[1]) * t1)
+                    mid = ((q0[0] + q1[0]) / 2, (q0[1] + q1[1]) / 2)
+                    piece = {"a": q0, "b": q1, "za": z0, "zb": z1, "rc": rc, "d": d,
+                             "dist": dist + t0 * L, "ow": ow, "lanes": lanes, "top": top, "line": i,
+                             "span": any(seg_dist(mid[0], mid[1], s_[0], s_[1]) < s_[2] + 0.3 for s_ in low)}
+                    for e in (q0, q1):
+                        dirs.setdefault(key(e), []).append(d)
+                    self.pieces.setdefault((int(mid[0]), int(mid[1])), []).append(piece)
+                dist += L
+        for ps in self.pieces.values():
+            for pc in ps:
+                for e, nm in (("a", "na"), ("b", "nb")):
+                    ds = dirs[key(pc[e])]
+                    d = pc["d"]
+                    sx = sum(v[0] if v[0] * d[0] + v[1] * d[1] > 0 else -v[0] for v in ds)
+                    sy = sum(v[1] if v[0] * d[0] + v[1] * d[1] > 0 else -v[1] for v in ds)
+                    L = math.hypot(sx, sy)
+                    m = (sx / L, sy / L) if len(ds) == 2 and L > 1e-6 else d
+                    c = max(0.6, m[0] * d[0] + m[1] * d[1])
+                    pc[nm] = (-m[1] / c, m[0] / c)          # mitred sideways direction
+            ps.sort(key=lambda pc: (max(pc["za"], pc["zb"]), pc["a"][0] + pc["a"][1]))
+
+    def z(self, a, b, f):
+        """Height at fraction f of the way from a to b (0 when on the ground)."""
+        prof = self.prof.get((a, b))
+        if not prof:
+            return 0.0
+        i = min(len(prof) - 2, max(0, int(f * (len(prof) - 1))))
+        (t0, z0), (t1, z1) = prof[i], prof[i + 1]
+        return z0 + (z1 - z0) * min(1.0, max(0.0, (f - t0) / ((t1 - t0) or 1)))
+
+    def hides(self, gx, gy, z):
+        """Is something at height z here covered by a higher deck (on screen)?"""
+        if not self.pieces:
+            return False
+        for x in (int(gx), int(gx) + 1, int(gx) - 1):
+            for y in (int(gy), int(gy) + 1, int(gy) - 1):
+                for pc in self.pieces.get((x, y), ()):
+                    zt = max(pc["za"], pc["zb"])
+                    if zt < z + 4:
+                        continue
+                    w = ROAD_W[pc["rc"]] + 0.12
+                    # a deck h px up covers ground up to h/16 tile further back
+                    for k in (0.0, 0.5, 1.0):
+                        o = (zt - z) / 16 * k
+                        if seg_dist(gx + o, gy + o, pc["a"], pc["b"]) < w:
+                            return True
+        return False
+
+
 def level_px(lv):
     lv = max(1.0, float(lv))
     if lv <= 15:
@@ -223,6 +437,7 @@ class CityRenderer:
                 self.seg_meta[(tuple(a), tuple(b))] = m
         self.rail_lines = [pc for pts in data.get("rails") or [] for pc in clip_polyline(pts, self.n)]
         self.junctions = junctions(self.road_lines)
+        self.over = Overpasses(data)
         # spatial index of road segments by tile, for keeping trees off the asphalt
         self.seg_index = {}
         for rc, pts in self.road_lines:
@@ -374,7 +589,7 @@ class CityRenderer:
                 t = self.tile(x + dx, y + dy)
                 if t is None or t in (ROAD, RAIL):
                     continue
-                if t in (PARK, FOREST, GRASS, LU_RES, CEMETERY, PITCH):
+                if t in (PARK, FOREST, GRASS, LU_RES, CEMETERY, PITCH, FARM):
                     k = "green"
                 elif t == LU_IND or t == IND or t == CONSTRUCTION:
                     k = "ind"
@@ -433,8 +648,105 @@ class CityRenderer:
                                      p(x0 + ux * en + ox, y0 + uy * en + oy, z))
             dist += L
 
+    def flat_roads(self):
+        """Road lines (and their meta) without the stretches raised on overpasses."""
+        if not self.over.prof:
+            return self.road_lines, self.road_meta
+        key = lambda q: (round(q[0], 2), round(q[1], 2))
+        roads, meta = [], []
+        for (rc, pts), m in zip(self.road_lines, self.road_meta):
+            runs, cur = [], [pts[0]]
+            for a, b in zip(pts, pts[1:]):
+                prof = self.over.prof.get((key(a), key(b)))
+                if not prof:
+                    cur.append(b)
+                    continue
+                at = lambda t: (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t)
+                for (t0, z0), (t1, z1) in zip(prof, prof[1:]):
+                    if z0 > 0 or z1 > 0:
+                        runs.append(cur)
+                        cur = [b if t1 >= 1 else at(t1)]
+                    else:
+                        cur.append(b if t1 >= 1 else at(t1))
+            runs.append(cur)
+            for r in runs:
+                if len(r) > 1:
+                    roads.append((rc, r))
+                    meta.append(m)
+        return roads, meta
+
+    def overpass(self, s, x, y):
+        """Raised road in this tile: walls (open where it spans something), deck,
+        asphalt, markings and parapets."""
+        p = self.p
+        pcs = self.over.pieces.get((x, y))
+        if not pcs:
+            return
+        conc, face = (158, 154, 146), (122, 118, 111)
+
+        def edge(pc, end, off, dz=0.0):
+            q, nv, z = (pc["a"], pc["na"], pc["za"]) if end == 0 else (pc["b"], pc["nb"], pc["zb"])
+            return p(q[0] + nv[0] * off, q[1] + nv[1] * off, max(0.0, z + dz))
+
+        def strip(pc, w, color):
+            pygame.draw.polygon(s, color, [edge(pc, 0, w), edge(pc, 1, w), edge(pc, 1, -w), edge(pc, 0, -w)])
+        for top in sorted({pc["top"] for pc in pcs}):
+            lot = [pc for pc in pcs if pc["top"] == top]
+            near = {}
+            for pc in lot:
+                w = ROAD_W[pc["rc"]] + 0.12
+                nx, ny = -pc["d"][1], pc["d"][0]
+                sd = 1 if nx + ny > 0 else -1                  # the side turned to the viewer
+                near[id(pc)] = sd * w
+                col = shade(face, 0.8 if sd * nx > sd * ny else 1.0)
+                a, b = edge(pc, 0, sd * w), edge(pc, 1, sd * w)
+                if pc["span"]:
+                    pygame.draw.polygon(s, col, [a, b, edge(pc, 1, sd * w, -3), edge(pc, 0, sd * w, -3)])
+                else:
+                    pygame.draw.polygon(s, col, [a, b, edge(pc, 1, sd * w, -99), edge(pc, 0, sd * w, -99)])
+            for pc in lot:
+                strip(pc, ROAD_W[pc["rc"]] + 0.12, conc)
+            # this tile's concrete edging may have run over a parallel carriageway
+            # drawn with an earlier tile: lay that asphalt again too
+            lay = [o for dx, dy in ((-1, -1), (0, -1), (-1, 0), (1, -1), (-1, 1))
+                   for o in self.over.pieces.get((x + dx, y + dy), ())
+                   if o["top"] == top and any(
+                       math.hypot(o["a"][0] - pc["a"][0], o["a"][1] - pc["a"][1]) <
+                       ROAD_W[o["rc"]] + ROAD_W[pc["rc"]] + 0.35 for pc in lot)] + lot
+            for pc in lay:
+                strip(pc, ROAD_W[pc["rc"]], ASPHALT_HW if pc["rc"] == 3 else ASPHALT)
+            for pc in lay:
+                for off, on, period, col in self.lane_lines(pc["rc"], pc["ow"], pc["lanes"]):
+                    if on >= period or pc["dist"] % period < on:
+                        pygame.draw.line(s, col, edge(pc, 0, off), edge(pc, 1, off))
+            for pc in lot:
+                w = ROAD_W[pc["rc"]] + 0.1
+                for off in (-w, w):
+                    mx = (pc["a"][0] + pc["b"][0]) / 2 - pc["d"][1] * off
+                    my = (pc["a"][1] + pc["b"][1]) / 2 + pc["d"][0] * off
+                    if any(o["line"] != pc["line"] and seg_dist(mx, my, o["a"], o["b"]) < ROAD_W[o["rc"]] + 0.08
+                           for dx in (-1, 0, 1) for dy in (-1, 0, 1)
+                           for o in self.over.pieces.get((x + dx, y + dy), ())):
+                        continue                               # opens onto a merging road
+                    pygame.draw.line(s, (206, 204, 196), edge(pc, 0, off, 1), edge(pc, 1, off, 1))
+
+    def lane_lines(self, rc, oneway, lanes):
+        """(offset, on, period, colour) of each lane line; same rules as markings()."""
+        white, yellow = (220, 220, 210), (226, 192, 60)
+        w = ROAD_W[rc]
+        if oneway:
+            n = min(lanes or (3 if rc == 3 else 2 if rc == 2 else 1), max(1, int(2 * w / 0.2)))
+            return [(-w + 2 * w * k / n, 0.2, 0.5, white) for k in range(1, n)]
+        per = min(max(1, (lanes or 2) // 2), max(1, int(w / 0.2)))
+        if self.yellow_centre and rc >= 2:
+            out = [(-0.035, 1, 1, yellow), (0.035, 1, 1, yellow)]
+        else:
+            out = [(0, 0.2, 0.45, yellow if self.yellow_centre else white)]
+        return out + [(sg * w * j / per, 0.2, 0.5, white) for j in range(1, per) for sg in (-1, 1)]
+
     def draw_network(self, s):
-        roads = self.road_lines
+        roads, road_meta = self.flat_roads()
+        up = self.over.zn
         # rail beds first (roads cross over them)
         for pts in self.rail_lines:
             self.ribbon(s, pts, 0.2, GRAVEL)
@@ -449,10 +761,12 @@ class CityRenderer:
         for rc, pts in sorted(roads, key=lambda r: r[0]):
             self.ribbon(s, pts, ROAD_W[rc], ASPHALT_HW if rc == 3 else ASPHALT)
         white = (220, 220, 210)
-        for (rc, pts), (ow, lanes) in zip(roads, self.road_meta):
+        for (rc, pts), (ow, lanes) in zip(roads, road_meta):
             self.markings(s, rc, pts, ow, lanes, ROAD_W[rc] + 0.15)
         # clear markings out of junction boxes (centre lines shouldn't cross them)
         for (jx, jy), (deg, wmax, rcmax) in self.junctions.items():
+            if up.get((round(jx, 2), round(jy, 2)), 0) > 0:
+                continue
             self.disc(s, jx, jy, wmax * 0.98, ASPHALT_HW if rcmax == 3 else ASPHALT)
         # zebra crossings only at simple, isolated street junctions (not
         # dual-carriageway tangles, not on bridges)
@@ -482,7 +796,8 @@ class CityRenderer:
                 if tuple(q) in self.junctions:
                     at.setdefault(tuple(q), []).append((rc, pts, i))
         for (jx, jy), (deg, wmax, rcmax) in self.junctions.items():
-            if rcmax >= 3 or deg < 3 or crowded((jx, jy)) or self.is_bridge(int(jx), int(jy)):
+            if rcmax >= 3 or deg < 3 or crowded((jx, jy)) or self.is_bridge(int(jx), int(jy)) or \
+                    up.get((round(jx, 2), round(jy, 2)), 0) > 0:
                 continue
             arms = at.get((jx, jy), ())
             mine = set()
@@ -804,6 +1119,43 @@ class CityRenderer:
                 self.surf.append([round((i + 0.5) / K, 3), round((j + 0.5) / K, 3), round(nx, 2), round(ny, 2)])
 
     # ================================================================ ground
+    # per season: (soil or crop, row colour) choices for farm parcels
+    FIELDS = {"summer": (((94, 146, 56), (66, 116, 42)), ((122, 164, 72), (92, 138, 54)),
+                         ((208, 184, 100), (184, 156, 76))),
+              "spring": (((136, 108, 76), (112, 152, 70)), ((128, 100, 70), (106, 82, 56)),
+                         ((118, 166, 76), (92, 142, 58))),
+              "autumn": (((196, 166, 92), (166, 134, 68)), ((160, 130, 84), (134, 106, 66)),
+                         ((178, 150, 80), (206, 182, 112))),
+              "winter": (((150, 128, 92), (124, 102, 72)), ((132, 108, 80), (108, 86, 62)),
+                         ((160, 142, 104), (136, 118, 84))),
+              "snow": (((224, 230, 238), (164, 146, 116)), ((230, 235, 242), (196, 196, 198)),
+                       ((208, 206, 202), (142, 120, 90)))}
+
+    def field(self, s, x, y):
+        """Farm field: crop rows (stubble in winter), one look per parcel."""
+        a = self.aux[y][x]
+        looks = self.FIELDS.get(self.season, self.FIELDS["summer"])
+        pr = random.Random(a * 7919)
+        look = pr.randrange(len(looks))
+        base, row = looks[look]
+        across = pr.random() < 0.5
+        self.diamond(s, x, y, 0, base)
+        for i in range(4):
+            k = (i + 0.5) / 4
+            p0, p1 = ((x, y + k), (x + 1, y + k)) if across else ((x + k, y), (x + k, y + 1))
+            pygame.draw.line(s, row, self.p(*p0), self.p(*p1))
+        # an unploughed strip where parcels meet
+        for dx, dy, q0, q1 in ((-1, 0, (x, y), (x, y + 1)), (0, -1, (x, y), (x + 1, y))):
+            if self.tile(x + dx, y + dy) == FARM and self.auxv(x + dx, y + dy) != a:
+                pygame.draw.line(s, self.sc((104, 128, 62)), self.p(*q0), self.p(*q1), 2)
+        if look == 2 and self.season in ("summer", "autumn") and random.Random(x * 1009 + y).random() < 0.13:
+            bx, by = self.p(x + 0.5, y + 0.5)                # a round hay bale
+            bx, by = int(bx), int(by)
+            pygame.draw.ellipse(s, shade(base, 0.7), (bx - 2, by, 7, 3))
+            s.fill((214, 182, 96), (bx - 2, by - 3, 5, 4))
+            s.fill((170, 136, 62), (bx + 1, by - 2, 2, 3))
+        return base
+
     def ground(self, s, x, y):
         t = self.t[y][x]
         rng = self.rng
@@ -824,12 +1176,15 @@ class CityRenderer:
         c = None
         if (t == ROAD and self.road_lines) or (t == RAIL and self.rail_lines):
             c = self.street_base(x, y)
+        if t == FARM:
+            c = self.field(s, x, y)
         c = c or {PARK: rng.choice(PARK_C), FOREST: rng.choice(PARK_C), LU_COM: LUCOM_C,
              LU_IND: LUIND_C, LU_RES: LURES_C, BEACH: SAND, PLAZA: PLAZA_C,
              ROAD: SIDEWALK, RAIL: GRAVEL, COM: (150, 150, 146), IND: (136, 128, 112),
              CIVIC: (170, 170, 160), PARKING: ASPHALT, PITCH: (84, 156, 64), POOL: (200, 200, 194),
              CEMETERY: (78, 128, 62), CONSTRUCTION: (150, 118, 82)}.get(t) or rng.choice(GRASS_C)
-        self.diamond(s, x, y, 0, c)
+        if t != FARM:
+            self.diamond(s, x, y, 0, c)
         if t in (GRASS, PARK, FOREST, LU_RES, RES, CEMETERY):
             self.speckle(s, x, y, 0, [shade(c, 0.85), shade(c, 1.15)], 6)
         elif t == PLAZA:
@@ -2087,6 +2442,8 @@ class CityRenderer:
             for x in range(max(0, d - n + 1), min(n, d + 1)):
                 y = d - x
                 t = self.t[y][x]
+                if (x, y) in self.over.pieces:
+                    self.overpass(s, x, y)
                 if self.is_bridge(x, y):
                     self.stamp_tile(s, depth, x, y, BRIDGE_Z + 4, lambda tmp: self.bridge(tmp, x, y))
                 elif t in BUILDING:
@@ -2192,6 +2549,8 @@ class City:
                            if all(self.is_water(x + dx, y + dy) for dx in (-2, 0, 2) for dy in (-2, 0, 2))]
         self.ferries = stitch_routes(self.data.get("ferries", []))
         self.water_set = set(self.water)
+        boating = self.boating_water()
+        self.open_water = [q for q in self.open_water if q in boating]
         import numpy as np
         pts = [self.proj(x + 0.5, y + 0.5, WATER_Z) for x, y in self.water]
         self.water_sx = np.array([p[0] for p in pts], dtype=np.float32)
@@ -2234,12 +2593,13 @@ class City:
         self.surf_sy = np.array([q[1] for q in sp], dtype=np.float32)
         open_set = set(self.open_water)
         self.canal_water = [t for t in self.water
-                            if t not in open_set and sum((t[0] + dx, t[1] + dy) in self.water_set
+                            if t not in open_set and t in boating and sum((t[0] + dx, t[1] + dy) in self.water_set
                                                          for dx, dy in DIRS) >= 2]
         self.road_graph = build_graph([pc for rc, pts in self.data.get("roads") or []
                                        for pc in clip_polyline(pts, n)])
         self.rail_graph = build_graph([pc for pts in self.data.get("rails") or []
                                        for pc in clip_polyline(pts, n)])
+        self.over = Overpasses(self.data)
         self.left_hand = left_hand_traffic(self.data["lat"], self.data["lon"])
         # graph nodes at tunnel mouths: movers that drive in come out of another one
         self.portal_nodes = {}
@@ -2304,7 +2664,7 @@ class City:
                 # snow stays bright at night (reflected city light): bluish-white ground
                 r, g, b = (rgb[..., i].astype(np.int16) for i in range(3))
                 snow = (r > 200) & (b >= r + 4) & (g >= r)
-                arr[snow] = (70, 80, 100)
+                arr[snow] = (26, 32, 46)
                 del r, g, b, snow
             del rgb
             arr[lit] = (255, 214, 120)
@@ -2345,11 +2705,14 @@ class City:
                     while t < L:
                         gx = x0 + ux * t - uy * off * side
                         gy = y0 + uy * t + ux * off * side
+                        lz = self.over.z((round(x0, 2), round(y0, 2)), (round(x1, 2), round(y1, 2)), t / L)
                         side = -side
                         t += 1.4
+                        if self.over.hides(gx, gy, lz):
+                            continue
                         if not (0 <= gx < n and 0 <= gy < n):
                             continue
-                        sx, sy = self.proj(gx, gy)
+                        sx, sy = self.proj(gx, gy, lz)
                         lamps.append((int(sx), int(sy), int(gx) + int(gy) + 1))
                     carry = t - L
             # all lamp pools at once (a per-pixel Python loop took ~1 s)
@@ -2365,6 +2728,32 @@ class City:
             np.clip(arr, 0, 255, out=arr)
             self._lights = pygame.surfarray.make_surface(arr.astype(np.uint8))
         return self._lights
+
+    BOATING_MIN = 250        # tiles (10 ha): smaller ponds and lakes get no boats
+
+    def boating_water(self):
+        """Water tiles of bodies big enough for boats.  Water under bridges and piers
+        joins up; a body cut off by the map edge counts from a smaller visible size."""
+        n = self.n
+        wet = {(x, y) for y in range(n) for x in range(n)
+               if self.tiles[y][x] in (WATER, PIER) or
+               (self.tiles[y][x] in (ROAD, RAIL) and self.aux[y][x] & BRIDGE_FLAG)}
+        out = set()
+        while wet:
+            body, todo = set(), [wet.pop()]
+            while todo:
+                x, y = todo.pop()
+                body.add((x, y))
+                for dx in (-1, 0, 1):
+                    for dy in (-1, 0, 1):
+                        q = (x + dx, y + dy)
+                        if q in wet:
+                            wet.remove(q)
+                            todo.append(q)
+            edge = any(x in (0, n - 1) or y in (0, n - 1) for x, y in body)
+            if len(body) >= (100 if edge else self.BOATING_MIN):
+                out |= body
+        return out
 
     def is_water(self, x, y):
         return 0 <= x < self.n and 0 <= y < self.n and self.tiles[y][x] == WATER
@@ -2906,14 +3295,18 @@ class GraphMover:
         gx = ax + (bx - ax) * f - dy * lane
         gy = ay + (by - ay) * f + dx * lane
         self.g = (gx, gy)
-        z = BRIDGE_Z if self.city.bridge(int(gx), int(gy)) else 0
+        z = 0          # (decks over water are at street level; overpasses add height below)
         # near a tunnel mouth: dip down the ramp, then gone before the mouth itself
         d = 9.0
         if self.b in self.portal_set:
             d = L - self.t
         if self.a in self.portal_set:
             d = min(d, self.t)
-        self.hidden = d < self.HIDE or (self.net_kind == "rail" and self.city.under_cover(gx, gy))
+        over = self.city.over
+        up = over.z((ax, ay), (bx, by), f) if self.net_kind == "road" else 0.0
+        z += up
+        self.hidden = d < self.HIDE or (self.net_kind == "rail" and self.city.under_cover(gx, gy)) or \
+            over.hides(gx, gy, up)
         if d < self.RAMP:
             z -= 5 * (1 - d / self.RAMP)
         return self.city.proj(gx, gy, z), (dx, dy)

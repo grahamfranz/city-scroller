@@ -16,6 +16,7 @@ import base64
 import json
 import math
 import os
+import random
 import re
 import sys
 import time
@@ -39,7 +40,7 @@ SS = 4              # supersampling for rasterising areas
 # Tile codes (shared with the renderer)
 (GRASS, WATER, PARK, FOREST, ROAD, _UNUSED, RAIL, RES, COM, IND, CIVIC,
  LU_RES, LU_COM, LU_IND, BEACH, PLAZA, PARKING, PITCH, POOL, PIER, CEMETERY,
- CONSTRUCTION) = range(22)
+ CONSTRUCTION, FARM) = range(23)
 
 # aux values
 SPORT = {"soccer": 1, "american_football": 1, "rugby_union": 1, "rugby_league": 1,
@@ -382,6 +383,8 @@ def bake(osm, bbox, lat):
                 lu in ("grass", "recreation_ground", "meadow", "village_green", "allotments") or \
                 nat == "grassland":
             return 2, PARK, 0
+        if lu in ("farmland", "orchard", "vineyard"):
+            return 1, FARM, 0
         if lu == "residential":
             return 1, LU_RES, 0
         if lu in ("commercial", "retail"):
@@ -571,6 +574,16 @@ def bake(osm, bbox, lat):
     def rail_covered(tags):
         return tags.get("covered") == "yes" and not tags.get("layer", "0").startswith("-")
 
+    def bridge_layer(tags):
+        """0 = on the ground, 1+ = on a bridge (OSM layer, at least 1)."""
+        if tags.get("bridge") in (None, "no"):
+            return 0
+        try:
+            return max(1, int(float(tags.get("layer", "1"))))
+        except ValueError:
+            return 1
+    road_layer, rail_layer = [], []      # parallel to road_lines / rail_lines
+
     # where do visible lines end?  at a tunnel (draw a portal), or nowhere (rail: buffer stop)
     pkey = lambda p: (round(p["lat"], 7), round(p["lon"], 7))
     vis_cnt = {"road": {}, "rail": {}}
@@ -626,6 +639,7 @@ def bake(osm, bbox, lat):
             if len(pts) > 1:
                 road_lines.append([rc, [[round(a, 2), round(b, 2)] for a, b in pts]])
                 road_meta.append([oneway, lanes])
+                road_layer.append(bridge_layer(tags))
             for t in line_tiles(pts):
                 old = road_tiles.get(t, (0, False))
                 road_tiles[t] = (max(old[0], rc), old[1] or br)
@@ -648,6 +662,7 @@ def bake(osm, bbox, lat):
             pts = [tproj(p) for p in g]
             if len(pts) > 1:
                 rail_lines.append([[round(a, 2), round(b, 2)] for a, b in pts])
+                rail_layer.append(bridge_layer(tags))
             for (x, y) in line_tiles(pts):
                 if cov and (grid[y, x] == ROAD or bids[y, x]):
                     covered.add((int(x), int(y)))
@@ -678,6 +693,51 @@ def bake(osm, bbox, lat):
 
     # ---------------------------------------------------------- objects
     objects = []
+    # big stretches of land the map says nothing about: fields where there is
+    # mapped farmland about, otherwise rough meadow with clumps of trees
+    rural = any(tags.get("landuse") in ("farmland", "farmyard") for tags, _r, _h, _g in ways)
+    blank = grid == GRASS
+    core = blank.copy()
+    for ay, ax in ((0, 1), (0, -1), (1, 0), (-1, 0)):
+        core &= np.roll(blank, (ay, ax), (0, 1))
+    todo = {(int(x), int(y)) for y, x in np.argwhere(core)}
+    wild = random.Random(len(ways))
+    while todo:
+        body, stack = [], [todo.pop()]
+        while stack:
+            x, y = stack.pop()
+            body.append((x, y))
+            for q in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)):
+                if q in todo:
+                    todo.remove(q)
+                    stack.append(q)
+        if len(body) < 80:
+            continue
+        for x, y in sorted(body):
+            if rural:
+                grid[y, x] = FARM
+            elif wild.random() < 0.03:
+                for _ in range(wild.randint(2, 6)):
+                    gx, gy = x + wild.gauss(0.5, 0.7), y + wild.gauss(0.5, 0.7)
+                    if 0 <= gx < GRID and 0 <= gy < GRID and grid[int(gy), int(gx)] == GRASS:
+                        objects.append(["tree", round(gx, 2), round(gy, 2), 0])
+    # fields are split into parcels (aux = parcel number), some with a line of trees between
+    def parcel(x, y):
+        row = y // 13
+        return 1 + ((x + row * 7) // 17 * 31 + row * 57) % 250
+    for y in range(GRID):
+        for x in range(GRID):
+            if grid[y, x] != FARM:
+                continue
+            a = parcel(x, y)
+            aux[y, x] = a
+            for qx, qy in ((x + 1, y), (x, y + 1)):
+                if qx < GRID and qy < GRID and grid[qy, qx] == FARM and parcel(qx, qy) != a \
+                        and (a + parcel(qx, qy)) % 2 == 0:
+                    for k in (0.2, 0.7):
+                        if wild.random() < 0.7:
+                            gx, gy = (qx, y + k) if qx > x else (x + k, qy)
+                            objects.append(["tree", round(gx - 0.05, 2), round(gy - 0.05, 2), 0])
     defaults = {"mast": 40, "lighthouse": 20, "crane": 45, "chimney": 50, "water_tower": 25}
 
     def inside(gx, gy):
@@ -753,6 +813,7 @@ def bake(osm, bbox, lat):
     return {"tiles": grid, "aux": aux, "heights": heights, "bids": new_bids,
             "buildings": blist, "objects": objects, "ferries": ferries,
             "roads": road_lines, "road_meta": road_meta, "rails": rail_lines,
+            "road_layer": road_layer, "rail_layer": rail_layer,
             "portals": portals, "covered": sorted(covered), "buffers": buffers,
             "water_hr": base64.b64encode(water_hr.tobytes()).decode(), "water_ss": SS}
 
