@@ -40,7 +40,7 @@ import pygame  # noqa: E402
 
 DATA_DIR = os.path.expanduser("~/.local/share/city-scroller/cities")
 CACHE_DIR = os.path.expanduser("~/.cache/city-scroller")
-RENDER_VERSION = 21
+RENDER_VERSION = 22
 
 TW, TH = 32, 16          # tile diamond size in base pixels
 HW, HH = TW // 2, TH // 2
@@ -1468,22 +1468,42 @@ class CityRenderer:
         else:
             hw = 0.16
         sx, sy = self.p(ex, ey)
-        left, top = int(sx) - 40, int(sy) - 40
+        left, top = int(sx) - 60, int(sy) - 60
 
         def draw(tmp):
             p = self.p
             if kind == "buffer":
                 self.oriented_box(tmp, (ex, ey), (dx, dy), hw, 0.08, 4, (196, 44, 40), (230, 230, 226))
                 return
-            h = 9 if rec[4] == "road" and rec[5] >= 2 else 7
-            A, B = self.oriented_box(tmp, (ex, ey), (dx, dy), hw + 0.06, 0.14, h,
-                                     (150, 146, 138), (176, 172, 164))
-            if -(dx + dy) > 0:      # the opening faces the viewer: draw it dark
-                ix, iy = -dy * (hw - 0.04), dx * (hw - 0.04)
-                a, b = (ex + ix, ey + iy), (ex - ix, ey - iy)
-                self.quad(tmp, [p(*a), p(*b), p(b[0], b[1], h - 3), p(a[0], a[1], h - 3)], (16, 16, 20))
+            h = 12 if rec[4] == "road" and rec[5] >= 2 else 10
+            nx, ny = -dy, dx
+            L = 1.3                                     # length of the cutting
 
-        self.stamp(s, depth, left, top, 80, 80, int(ex) + int(ey) + 1, draw)
+            def side_wall(sd):
+                o = hw + 0.05
+                P0 = (ex - dx * L + nx * o * sd, ey - dy * L + ny * o * sd)
+                P1 = (ex + nx * o * sd, ey + ny * o * sd)
+                # a wedge of concrete rising from street level to the headwall
+                self.quad(tmp, [p(*P0), p(*P1), p(P1[0], P1[1], h), p(P0[0], P0[1], 1)],
+                          (150, 146, 138) if sd * (nx + ny) > 0 else (128, 124, 118))
+                pygame.draw.line(tmp, (186, 182, 174), p(P0[0], P0[1], 1), p(P1[0], P1[1], h))
+
+            sides = sorted((1, -1), key=lambda sd: sd * (nx + ny))      # far wall first
+            facing = -(dx + dy) > 0          # cutting (and opening) on the viewer's side
+            if not facing:
+                for sd in sides:
+                    side_wall(sd)
+            self.oriented_box(tmp, (ex, ey), (dx, dy), hw + 0.1, 0.16, h,
+                              (150, 146, 138), (104, 140, 80))        # grassy top: the hill
+            if facing:
+                ix, iy = nx * (hw - 0.03), ny * (hw - 0.03)
+                a_, b_ = (ex + ix, ey + iy), (ex - ix, ey - iy)
+                self.quad(tmp, [p(*a_), p(*b_), p(b_[0], b_[1], h - 3), p(a_[0], a_[1], h - 3)],
+                          (14, 14, 18))
+                for sd in sides:
+                    side_wall(sd)
+
+        self.stamp(s, depth, left, top, 120, 120, int(ex) + int(ey) + 1, draw)
 
     def portal_ramps(self, s):
         """The road/track darkens as it dips into each tunnel mouth."""
@@ -1494,9 +1514,9 @@ class CityRenderer:
             hw = ROAD_W[rc] if k == "road" else 0.16
             base = (ASPHALT_HW if rc == 3 else ASPHALT) if k == "road" else GRAVEL
             nx, ny = -dy, dx
-            for i in range(6):
-                a0, a1 = 0.7 - i * 0.12, 0.7 - (i + 1) * 0.12
-                c = mix(base, dark, (i + 1) / 6)
+            for i in range(8):
+                a0, a1 = 1.3 - i * 0.16, 1.3 - (i + 1) * 0.16
+                c = mix(base, dark, ((i + 1) / 8) ** 1.3)
                 q = [(ex - dx * a0 + nx * hw, ey - dy * a0 + ny * hw),
                      (ex - dx * a0 - nx * hw, ey - dy * a0 - ny * hw),
                      (ex - dx * a1 - nx * hw, ey - dy * a1 - ny * hw),
@@ -2644,6 +2664,42 @@ class Saver:
         self.sky_t = -1e9        # re-evaluate the light now
         self.tint = None
 
+    def rain_layers(self):
+        """Two tileable textures of faint, thin streaks (near and far)."""
+        key = (self.weather, self.wx_amount, self.night > 0.5)
+        if getattr(self, "_rain_key", None) == key:
+            return self._rain
+        rng = random.Random(7)
+        T = 512
+        amt = self.wx_amount * (1.4 if self.weather == "storm" else 1.0)
+        dim = 0.6 if self.night > 0.5 else 1.0
+        layers = []
+        for count, length, lvl in ((int(260 * amt), (14, 24), 34), (int(420 * amt), (8, 14), 20)):
+            t = pygame.Surface((T, T))
+            t.fill((0, 0, 0))
+            for _ in range(count):
+                x, y = rng.uniform(0, T), rng.uniform(0, T)
+                L = rng.uniform(*length)
+                c = int(lvl * dim * rng.uniform(0.7, 1.2))
+                col = (c, c + 3, c + 8)
+                for ox in (-T, 0):          # copies so streaks wrap across tile edges
+                    for oy in (-T, 0):
+                        pygame.draw.line(t, col, (x + ox, y + oy), (x + ox + L * 0.22, y + oy + L))
+            layers.append(t)
+        self._rain_key, self._rain = key, layers
+        return layers
+
+    def draw_rain(self, screen, now):
+        W, H = screen.get_size()
+        T = 512
+        for t, speed in zip(self.rain_layers(), (1100, 700)):
+            off = now * speed
+            oy = int(off) % T
+            ox = int(off * 0.22) % T
+            for y in range(oy - T, H, T):
+                for x in range(ox - T, W, T):
+                    screen.blit(t, (x, y), special_flags=pygame.BLEND_RGB_ADD)
+
     def draw_weather(self, view, now):
         vw, vh = view.get_size()
         night = self.night
@@ -2658,26 +2714,7 @@ class Saver:
             elif now > self.next_flash + 0.3:
                 self.next_flash = now + self.rng.uniform(6, 20)
         if self.weather in ("rain", "storm"):
-            near = (140, 154, 176) if night > 0.5 else (184, 194, 212)
-            far = (110, 120, 138) if night > 0.5 else (150, 160, 178)    # subtler, further away
-            # streaks of rain falling past the viewpoint: each is seen briefly, then a
-            # new one appears somewhere else (stateless: a function of time).  No
-            # splashes: at this altitude a visible splash would be car-sized.
-            for i, (x0, ph, k) in enumerate(self.drops):
-                t = now * 2.2 * k + ph * 7
-                cyc = int(t)
-                f = t - cyc
-                h = (i * 73856093 ^ cyc * 19349663) & 0xFFFFFF
-                lx, ly = h % (vw + 40) - 20, (h >> 12) % vh          # where it lands
-                fall = 50 + 40 * k
-                if f < 0.82:
-                    y = ly - fall * (1 - f / 0.82)
-                    x = lx - (ly - y) * 0.25
-                    if k > 1.1:
-                        pygame.draw.line(view, near, (int(x), int(y)), (int(x + 1.5), int(y + 6)))
-                    else:
-                        pygame.draw.line(view, far, (int(x), int(y)), (int(x + 1), int(y + 4)))
-
+            pass        # rain is drawn at full resolution after upscaling (draw_rain)
         else:
             bright = (226, 232, 244) if night > 0.5 else (250, 252, 255)
             dim = (170, 180, 200) if night > 0.5 else (196, 202, 214)
@@ -2980,6 +3017,8 @@ class Saver:
         pygame.transform.scale(view, (view.get_width() * s, view.get_height() * s),
                                self.buf.subsurface((0, 0, view.get_width() * s, view.get_height() * s)))
         self.screen.blit(self.buf, (-int(fx * s), -int(fy * s)))
+        if self.weather in ("rain", "storm"):
+            self.draw_rain(self.screen, now)
 
         lat, lon = self.city.data["lat"], self.city.data["lon"]
         draw_panel(self.screen, self.font,
