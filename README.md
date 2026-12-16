@@ -43,7 +43,7 @@ commit, and run `./fetch_cities.py`.
 |---|---|
 | `--fullscreen` | Fill the screen |
 | `--scale=3` | Chunkier pixels |
-| `--calm` | No people, birds, sky visitors, planes, emergency vehicles or fireflies |
+| `--calm` | Just the city, slowly: no people, birds, aircraft, sirens or fireflies, nothing flashing, half the traffic, few boats, softer rain and neon |
 | `--prerender` | Draw every map ahead of time |
 | `--snapshot out.png Amsterdam` | Save one frame; add `--sun=-12`, `--hour=8`, `--season=autumn` or `--weather=rain` to set the scene |
 

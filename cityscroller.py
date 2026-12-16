@@ -41,7 +41,7 @@ import pygame  # noqa: E402
 
 DATA_DIR = os.path.expanduser("~/.local/share/city-scroller/cities")
 CACHE_DIR = os.path.expanduser("~/.cache/city-scroller")
-RENDER_VERSION = 41
+RENDER_VERSION = 42
 
 TW, TH = 32, 16          # tile diamond size in base pixels
 HW, HH = TW // 2, TH // 2
@@ -1961,6 +1961,8 @@ class CityRenderer:
         return b
 
     def windows(self, s, a, b, h, wall, lit_p, rng, step_y=3, kind="tower", start=4):
+        """Rows of windows up a wall.  start: height of the lowest row, or a function
+        giving it for each column (pixels from the left end of the wall)."""
         dx = b[0] - a[0]
         dy = b[1] - a[1]
         n = int(abs(dx))
@@ -1972,7 +1974,7 @@ class CityRenderer:
         for i in range(2, n - 1, 3):
             fx = a[0] + sgn * i
             fy = a[1] + dy * i / abs(dx)
-            yy = start
+            yy = start(i) if callable(start) else start
             while yy < h - 2:
                 s.fill(lit if rng.random() < lit_p else dark, (int(fx), int(fy - yy - 2), 1, 2))
                 yy += step_y
@@ -2014,13 +2016,7 @@ class CityRenderer:
             if win_kind:
                 start = 4
                 if b.get("shops") and self.near_road(x, y):
-                    # shopfront band with a coloured awning
-                    aw = b["rng"].choice(AWNINGS) if "aw" not in b else b["aw"]
-                    b["aw"] = aw
-                    pygame.draw.line(s, aw, (face[0][0], face[0][1] - 4), (face[1][0], face[1][1] - 4), 2)
-                    pygame.draw.line(s, SHOP_GLASS, (face[0][0], face[0][1] - 1),
-                                     (face[1][0], face[1][1] - 1))
-                    start = 8
+                    start = self.shopfronts(s, x, y, b, face, col, face is rf)
                 self.windows(s, face[0], face[1], h, col, b["lit"] * litf, wr,
                              3 if win_kind == "tower" else 4, win_kind, start)
                 self.neon_sign(s, x, y, b, face, h, wr)
@@ -2117,6 +2113,54 @@ class CityRenderer:
             v = min(0.95, u + 0.28)
             qx, qy = ax + (bx - ax) * v, ay + (by - ay) * v
             pygame.draw.line(s, col, (int(px), int(py) - 6), (int(qx), int(qy) - 6), 2)
+
+    def shopfronts(self, s, x, y, b, face, wall, shady):
+        """The ground floor of one tile of a shopping street: a row of separate shops,
+        each with its own awning or sign, and between them plain house fronts with a
+        window or a street door.  Busy streets are nearly all shops, quiet ones have
+        one here and there.  Returns where the windows above start, per column."""
+        if "shop_p" not in b:
+            cx, cy = b["center"]
+            b["shop_p"] = 0.35 + 0.45 * min(1, self.local_density(cx, cy) * 1.3)
+        rng = random.Random(f"{self.name}/{x}/{y}/{shady}")
+        (ax, ay), (bx, by) = face[0], face[1]
+        n = int(abs(bx - ax))
+        sgn = 1 if bx > ax else -1
+        tone = 0.8 if shady else 1.0
+        taken = set()
+
+        def put(i, up, tall, c):
+            s.fill(c, (int(ax + sgn * i), int(ay + (by - ay) * i / max(1, n)) - up, 1, tall))
+
+        i = 0
+        while i < n:
+            w = rng.randint(4, 7)
+            if n - i - w < 4:
+                w = n - i                                   # no slivers at the end
+            if rng.random() >= b["shop_p"]:                 # somebody's front door, or just windows
+                if rng.random() < 0.4:
+                    put(i + w // 2, 4, 4, shade(wall, 0.42))
+                    taken.update((i + w // 2 - 1, i + w // 2, i + w // 2 + 1))
+                i += w
+                continue
+            style = rng.random()
+            c = shade(rng.choice(AWNINGS), tone)
+            door = i + rng.choice((1, w - 2))
+            for k in range(i, i + w):
+                taken.add(k)
+                if k == i + w - 1:                          # the pier between two shops
+                    continue
+                put(k, 3, 3, shade(wall, 0.5))
+                if k != door:
+                    put(k, 2, 2 if style > 0.55 else 1, SHOP_GLASS)
+                if style < 0.3:                             # striped awning
+                    put(k, 5, 2, c if (k - i) % 2 else shade((236, 232, 220), tone))
+                elif style < 0.75:                          # plain awning
+                    put(k, 5, 2, c)
+                else:                                       # no awning: a painted sign board
+                    put(k, 5, 1, mix(c, wall, 0.35))
+            i += w
+        return lambda k: 8 if k in taken else 4
 
     def near_road(self, x, y):
         return any(self.tile(x + dx, y + dy) == ROAD for dx, dy in ((1, 0), (0, 1)))
@@ -3414,6 +3458,9 @@ class City:
                     glow[x:x + 2, y:y + 2][pane] = (255, 198, 104)
             for c, shining in zip(NEON, NEON_GLOW):
                 px, py = where(c)
+                if Saver.calm:
+                    glow[px, py] = [v // 2 for v in shining]
+                    continue
                 halo = np.array([int(v * 0.35) for v in shining], dtype=np.uint16)
                 for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
                     hx, hy = np.clip(px + dx, 0, W - 1), np.clip(py + dy, 0, H - 1)
@@ -4732,7 +4779,10 @@ class Saver:
     hour_override = None    # set by --hour= for testing (parked cars, beaches)
     weather_override = None  # set by --weather=rain|snow|clear for testing
     visitor_override = None  # set by --visitor=balloon|blimp|ufo|fireworks for testing
-    calm = False             # no people, birds or sky visitors (settings.json "calm": true, or --calm)
+    # settings.json "calm": true, or --calm.  Just the city, slowly: no people, birds, sky
+    # visitors, planes, sirens or fireflies; nothing flashes or flickers; half the traffic,
+    # few boats, softer rain and neon
+    calm = False
     VISIT_GAP = (6 * 60, 14 * 60)   # seconds between sky visitors
 
     def __init__(self, screen, scale, city_secs, speed, remember=False):
@@ -4740,7 +4790,7 @@ class Saver:
         self.remember = remember     # note which cities have been shown, for the next start
         self.scale = scale
         self.city_secs = city_secs
-        self.speed = speed
+        self.speed = speed * 0.6 if self.calm else speed
         self.paths = sorted(glob.glob(os.path.join(DATA_DIR, "*.json")))
         if not self.paths:
             raise SystemExit("No cities found. Run fetch_cities.py first.")
@@ -4763,6 +4813,8 @@ class Saver:
             self.cars = [Mover(c, c.roads, rng, rng.uniform(0.8, 1.6)) for _ in range(min(500, len(c.roads) // 4))]
         else:
             self.cars = []
+        if self.calm:
+            self.cars = self.cars[::2]
         for car in self.cars:
             car.color = rng.choice(CAR_COLORS)
         tn, ta = c.rail_graph
@@ -4777,6 +4829,8 @@ class Saver:
             self.boats += [Boat(c, rng) for _ in range(min(12, max(2, len(c.open_water) // 300)))]
         if len(c.canal_water) > 30:
             self.boats += [CanalBoat(c, rng) for _ in range(min(10, len(c.canal_water) // 70))]
+        if self.calm:
+            self.boats = self.boats[::3]
         W, H = c.surface.get_size()
         self.clouds = [Cloud(rng, W, H) for _ in range(16)]
         self.flocks = [] if self.calm else [Flock(self, rng) for _ in range(3)]
@@ -4826,6 +4880,9 @@ class Saver:
         self.target = self.rand_point(far_from=self.cam)
 
     SEEN_FILE = os.path.join(CACHE_DIR, "shown.json")
+    # the little window in the settings dialog goes through the cities on its own, so
+    # that it neither repeats the same few nor uses up turns of the real thing
+    PREVIEW_SEEN_FILE = os.path.join(CACHE_DIR, "shown-preview.json")
 
     def seen(self):
         """When each city was last shown: {file name: time}."""
@@ -4978,7 +5035,7 @@ class Saver:
         return bool(cl) and cl["t"][_dt.date.today().month - 1] >= 18
 
     def update_night(self, dt):
-        if getattr(self, "night", 0) < 0.4:
+        if self.calm or getattr(self, "night", 0) < 0.4:
             return
         rng, c = self.rng, self.city
         # people switch lights off and on again
@@ -4997,8 +5054,6 @@ class Saver:
                             self.windows_off.append(((x, y), col))
                             surf.fill((0, 0, 0), (x, y, 1, 2))
                         break
-        if self.calm:
-            return
         if self.plane:
             self.plane.update(dt)
             if self.plane.left <= 0:
@@ -5084,14 +5139,14 @@ class Saver:
                 for k in (-1, 0):
                     self.put(view, int(sx) + k, int(sy) - 3, mix(col, (255, 255, 255), 0.4), lim)
         for sx, sy, ph in c.beacons:                       # red lights on tall things
-            if (now * 0.55 + ph) % 1.0 < 0.5 and self.visible(sx, sy, 2):
+            if (self.calm or (now * 0.55 + ph) % 1.0 < 0.5) and self.visible(sx, sy, 2):
                 x, y = sx - ix, sy - iy
                 view.fill((150, 24, 22), (x - 1, y, 3, 1))
                 view.fill((150, 24, 22), (x, y - 1, 1, 3))
                 view.fill((255, 84, 70), (x, y, 1, 1))
         for x, y in c.tvs:                                 # somebody's watching television
             if self.visible(x, y, 0):
-                f = 0.62 + 0.38 * math.sin(int(now * 5 + x) * 12.9898 + y)
+                f = 0.62 if self.calm else 0.62 + 0.38 * math.sin(int(now * 5 + x) * 12.9898 + y)
                 view.fill((int(80 * f), int(140 * f), int(235 * f)), (x - ix, y - iy, 1, 2))
         for sx, sy in c.life.get("lighthouses", ()):
             if self.visible(sx, sy, 170):
@@ -5176,6 +5231,8 @@ class Saver:
 
     def set_weather(self, w):
         kind, amount = w
+        if self.calm:                        # no lightning, and half the rain or snow
+            kind, amount = "rain" if kind == "storm" else kind, amount * 0.5
         self.weather, self.wx_amount = kind, amount
         self.city.set_beach(kind)
         rng = self.rng
@@ -5604,6 +5661,8 @@ class Saver:
         water = c.water
         for i in on:
             x, y = water[i]
+            if self.calm and (x + y) % 2:
+                continue
             sx, sy = float(wsx[i]), float(wsy[i])
             ph = math.sin(t + (x * 12.9898 + y * 78.233)) * 0.5 + 0.5
             lim = x + y + 1
@@ -5891,9 +5950,10 @@ def main():
         pygame.mouse.set_visible(True)
         screen = pygame.display.set_mode((1280, 720))
         pygame.display.set_caption("City Scroller")
-    if screen.get_height() < 600 and scale > 1:
-        scale = 1      # small preview window in the settings dialog
-    saver = Saver(screen, scale, city_secs=120, speed=12, remember=screen.get_height() >= 600)
+    if screen.get_height() < 600:            # small preview window in the settings dialog
+        scale = 1
+        Saver.SEEN_FILE = Saver.PREVIEW_SEEN_FILE
+    saver = Saver(screen, scale, city_secs=120, speed=12, remember=True)
     clock = pygame.time.Clock()
     last = time.monotonic()
     fps, fps_t = 30, -1e9
