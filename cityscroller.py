@@ -4865,27 +4865,27 @@ def soft_spot(r, col, steps=4):
     return spr
 
 
-BEAMS = {}
-
-
-def headlight_beam(ux, uy):
-    """Light thrown on the road ahead, for a car heading (ux, uy) on screen.
-    Returns (sprite to add, offset of the car in it)."""
-    k = int(round(math.atan2(uy, ux) / (2 * math.pi) * 48)) % 48
-    if k not in BEAMS:
+@functools.lru_cache(maxsize=None)
+def beam_tables():
+    """The light thrown on the road ahead of a car, for 48 directions on screen:
+    (pixel offsets from the car [48, n, 2], colours [48, n, 3]), padded with black."""
+    import numpy as np
+    R, dirs = 17, []
+    for k in range(48):
         a = k * 2 * math.pi / 48
         dx, dy = math.cos(a), math.sin(a)
-        R = 17
-        spr = pygame.Surface((2 * R + 1, 2 * R + 1))
-        for x in range(2 * R + 1):
-            for y in range(2 * R + 1):
-                along = (x - R) * dx + (y - R) * dy
-                across = abs(-(x - R) * dy + (y - R) * dx)
+        px = []
+        for x in range(-R, R + 1):
+            for y in range(-R, R + 1):
+                along = x * dx + y * dy
+                across = abs(-x * dy + y * dx)
                 if 2 <= along <= 15 and across <= 0.6 + along * 0.2:
                     f = (0.9, 0.62, 0.4, 0.2)[min(3, int((along - 2) / 3.4))]
-                    spr.set_at((x, y), (int(62 * f), int(57 * f), int(42 * f)))
-        BEAMS[k] = (spr, R)
-    return BEAMS[k]
+                    px.append((x, y, int(62 * f), int(57 * f), int(42 * f)))
+        dirs.append(px)
+    most = max(map(len, dirs))
+    t = np.array([px + [(0, 0, 0, 0, 0)] * (most - len(px)) for px in dirs], dtype=np.int32)
+    return t[:, :, :2], t[:, :, 2:]
 
 
 # ------------------------------------------------------------- the saver ---
@@ -5226,6 +5226,28 @@ class Saver:
                     car.speed *= 1.7
                     car.color = (244, 246, 250)
 
+    def shine_beams(self, view, beams, ix, iy):
+        """Add the light of all headlights at once, pixel by pixel: only what each
+        beam lights up, and only where nothing nearer is in the way."""
+        if not beams:
+            return
+        import numpy as np
+        depth = self.city.depth
+        at, light = beam_tables()
+        x, y, lim, k = np.array(beams, dtype=np.int32).T
+        px, py, col = x[:, None] + at[k, :, 0], y[:, None] + at[k, :, 1], light[k]
+        vw, vh = view.get_size()
+        ok = (px >= ix) & (py >= iy) & (px < min(ix + vw, depth.shape[0])) & (py < min(iy + vh, depth.shape[1]))
+        px, py, col, lim = px[ok], py[ok], col[ok], np.broadcast_to(lim[:, None], ok.shape)[ok]
+        ok = depth[px, py] <= lim
+        # (beams overlap: add them up before touching the picture)
+        spot, where = np.unique((px[ok] - ix) * vh + py[ok] - iy, return_inverse=True)
+        col = col[ok]
+        total = np.stack([np.bincount(where, col[:, c], len(spot)) for c in range(3)], 1).astype(np.int32)
+        pic = pygame.surfarray.pixels3d(view)
+        vx, vy = spot // vh, spot % vh
+        pic[vx, vy] = np.minimum(255, pic[vx, vy] + total)
+
     def draw_night(self, view, now, ix, iy, lamps):
         """The lights that move or change, on top of the still ones."""
         c = self.city
@@ -5251,6 +5273,7 @@ class Saver:
             view.blit(spr, (x0 - ix, y0 - iy), special_flags=add)
 
         head, tail = (196, 188, 150), (176, 30, 26)
+        beams, dots = [], []
         for sx, sy, dx, dy, lim, car in lamps:
             a = math.atan2((dx + dy) / 2, dx - dy)
             was = getattr(car, "beam", None)
@@ -5259,12 +5282,13 @@ class Saver:
                 most = 5 * max(0.0, now - was[1])
                 a = was[0] + max(-most, min(most, turn))
             car.beam = (a, now)
-            ux, uy = math.cos(a), math.sin(a)
-            spr, r = headlight_beam(ux, uy)
-            shed(spr, int(sx) - r, int(sy) - r, lim)
-            ox, oy = round(ux * 2.4), round(uy * 2.4)
-            self.put(view, sx + ox, sy + oy, head, lim)
-            self.put(view, sx - ox, sy - oy, tail, lim)
+            beams.append((int(sx), int(sy), lim, int(round(a / (2 * math.pi) * 48)) % 48))
+            ox, oy = round(math.cos(a) * 2.4), round(math.sin(a) * 2.4)
+            dots.append((sx + ox, sy + oy, head, lim))
+            dots.append((sx - ox, sy - oy, tail, lim))
+        self.shine_beams(view, beams, ix, iy)
+        for dot in dots:
+            self.put(view, *dot)
         if self.siren and self.siren[0].near and not self.siren[0].hidden:
             car = self.siren[0]
             (sx, sy), _ = car.pos()
