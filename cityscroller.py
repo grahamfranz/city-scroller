@@ -4358,7 +4358,7 @@ class GraphTrain(GraphMover):
         (sx, sy), _ = self.pos(0)
         last = self.trail[-1] if self.trail else None
         if last is None or math.hypot(sx - last[0], sy - last[1]) >= 1:
-            self.trail.append((sx, sy, self.hidden))
+            self.trail.append((sx, sy, self.hidden, self.depth_limit()))
             self.trail = self.trail[-(self.cars * 8 + 2):]
 
 
@@ -4423,7 +4423,7 @@ class Train(Mover):
         (sx, sy), _ = self.pos(0)
         last = self.trail[-1] if self.trail else None
         if last is None or math.hypot(sx - last[0], sy - last[1]) >= 1:
-            self.trail.append((sx, sy, False))
+            self.trail.append((sx, sy, False, self.depth_limit()))
             self.trail = self.trail[-(self.cars * 8 + 2):]
 
 
@@ -5734,12 +5734,30 @@ class Saver:
                 alpha = pygame.surfarray.pixels_alpha(tmp)
                 alpha[x0 - ox:x1 - ox, y0 - oy:y1 - oy][region] = 0
                 del alpha
-        view.blit(tmp, (ox - self.ix, oy - self.iy))
+        at = view.blit(tmp, (ox - self.ix, oy - self.iy))
+        if at.w and at.h:
+            self.hulls.append((b, at))
+            shown = pygame.surfarray.array_alpha(tmp.subsurface(at.move(self.ix - ox, self.iy - oy))) > 0
+            self.afloat[at.x:at.right, at.y:at.bottom][shown] = len(self.hulls)
+
+    def unlit_hulls(self, view):
+        """The boats as they are now, to put back once the still lights are on: those
+        include reflections in the water, which a boat floats on top of."""
+        wm = self.city.watermask
+        kept = []
+        for _, at in self.hulls:
+            x, y = at.x + self.ix, at.y + self.iy
+            sel = self.afloat[at.x:at.right, at.y:at.bottom] > 0
+            sel = sel & wm[x:x + at.w, y:y + at.h]
+            if sel.any():
+                kept.append((at, sel, pygame.surfarray.array3d(view.subsurface(at))[sel]))
+        return kept
 
     def visible(self, sx, sy, m=8):
         return self.ix - m < sx < self.ix + self.vw + m and self.iy - m < sy < self.iy + self.vh + m
 
     def draw(self, now):
+        import numpy as np
         s = self.scale
         cx, cy = self.cam
         ix, iy = int(cx), int(cy)
@@ -5782,8 +5800,10 @@ class Saver:
         self.draw_fountains(view, now, ix, iy)
         self.draw_people(view, now, ix, iy)
 
-        # boats
-        for b in self.boats:
+        # boats, far ones first; afloat notes which boat each pixel shows, for the lights later
+        self.afloat = np.zeros(view.get_size(), dtype=np.uint16)
+        self.hulls = []
+        for b in sorted(self.boats, key=lambda b: sum(b.gpos()[:2])):
             gx, gy, hx, hy = b.gpos()
             if b.route:
                 if b.docked():
@@ -5800,7 +5820,6 @@ class Saver:
         carriages = []
         for tr in self.trains:
             trail = tr.trail
-            lim = tr.depth_limit()
             for k in range(tr.cars):
                 i = len(trail) - 1 - k * 8
                 if i < 1:
@@ -5808,13 +5827,14 @@ class Saver:
                 seg = trail[max(0, i - 6):i + 1]
                 if any(q is None or q[2] for q in seg):      # in a tunnel (or across the jump)
                     continue
-                (ax, ay, _), (bx, by, _) = trail[i], trail[max(0, i - 6)]
+                (ax, ay), (bx, by) = trail[i][:2], trail[max(0, i - 6)][:2]
                 if not self.visible(ax, ay, 20):
                     continue
                 for j in range(7):
                     qx = int(ax + (bx - ax) * j / 6)
                     qy = int(ay + (by - ay) * j / 6)
                     col = shade(tr.color, 0.8) if k == 0 and j < 2 else tr.color
+                    lim = trail[max(0, i - j)][3]       # where this bit is, not the engine
                     self.put(view, qx, qy - 2, col, lim)
                     self.put(view, qx, qy - 1, col, lim)
                     if j % 2:
@@ -5907,7 +5927,12 @@ class Saver:
                 k = int(255 * night)
                 glow = glow.copy()
                 glow.blit(self.solid(glow.get_size(), (k, k, k)), (0, 0), special_flags=pygame.BLEND_RGB_MULT)
+            kept = self.unlit_hulls(view)
             view.blit(glow, (0, 0), special_flags=pygame.BLEND_RGB_ADD)
+            for at, sel, was in kept:
+                px = pygame.surfarray.pixels3d(view.subsurface(at))
+                px[sel] = was
+                del px
         if night > 0.3:
             self.draw_night(view, now, ix, iy, lamps)
             head = (255, 250, 214)
@@ -5916,27 +5941,34 @@ class Saver:
             for tr in self.trains:          # train headlight
                 seg = tr.trail[-3:]
                 if len(tr.trail) > 3 and not any(q is None or q[2] for q in seg):
-                    (ax, ay, _), (bx, by, _) = tr.trail[-1], tr.trail[-3]
+                    (ax, ay), (bx, by) = tr.trail[-1][:2], tr.trail[-3][:2]
                     ux, uy = ax - bx, ay - by
                     l = math.hypot(ux, uy) or 1
-                    self.put(view, int(ax + ux / l * 2), int(ay + uy / l * 2) - 1, head, tr.depth_limit())
-            for b in self.boats:            # mast / cabin light
+                    self.put(view, int(ax + ux / l * 2), int(ay + uy / l * 2) - 1, head, tr.trail[-1][3])
+            vw, vh = view.get_size()
+            for n, (b, _) in enumerate(self.hulls, 1):      # mast / cabin light
                 gx, gy, hx, hy = b.gpos()
-                if not self.city.is_water(int(gx), int(gy)) or (b.route and b.docked()):
-                    continue
                 sx, sy = p(gx, gy, WATER_Z)
-                if not self.visible(sx, sy):
-                    continue
                 lim = int(gx) + int(gy)
-                self.put(view, int(sx), int(sy) - 3, (255, 236, 170), lim)
+
+                def boat_at(x, y):
+                    x, y = x - ix, y - iy
+                    return int(self.afloat[x, y]) if 0 <= x < vw and 0 <= y < vh else 0
+
+                if boat_at(int(sx), int(sy) - 3) in (0, n):
+                    self.put(view, int(sx), int(sy) - 3, (255, 236, 170), lim)
                 hx, hy = b.turn_sprite(hx, hy)
-                l = 1
                 for u, z in BOAT_LIGHTS.get(b.kind, ()):        # cabin windows, and their shimmer below
-                    qx, qy = (int(v) for v in p(gx + hx / l * u, gy + hy / l * u, WATER_Z))
-                    self.put(view, qx, qy - z + 2, (255, 220, 136), lim)
-                    for k in range(5, 12, 2):
-                        wob = int(math.sin(now * 2.2 + k + qx * 0.7) * 1.4)
-                        self.put_water(view, qx + wob, qy + k, shade((190, 156, 92), 1.1 - k / 14), lim)
+                    qx, qy = (int(v) for v in p(gx + hx * u, gy + hy * u, WATER_Z))
+                    if boat_at(qx, qy - z + 2) in (0, n):
+                        self.put(view, qx, qy - z + 2, (255, 220, 136), lim)
+                    k0 = 5
+                    while k0 < 14 and boat_at(qx, qy + k0) == n:    # from its own waterline down
+                        k0 += 1
+                    for k in range(0, 7, 2):
+                        x = qx + int(math.sin(now * 2.2 + k + 5 + qx * 0.7) * 1.4)
+                        if not boat_at(x, qy + k0 + k):
+                            self.put_water(view, x, qy + k0 + k, shade((190, 156, 92), 1.1 - (k + 5) / 14), lim)
 
         if self.sun_up and self.weather in (None, "cloudy"):   # birds fly by day, under the clouds
             for fl in self.flocks:
