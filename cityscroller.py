@@ -41,7 +41,7 @@ import pygame  # noqa: E402
 
 DATA_DIR = os.path.expanduser("~/.local/share/city-scroller/cities")
 CACHE_DIR = os.path.expanduser("~/.cache/city-scroller")
-RENDER_VERSION = 38
+RENDER_VERSION = 39
 
 TW, TH = 32, 16          # tile diamond size in base pixels
 HW, HH = TW // 2, TH // 2
@@ -1802,6 +1802,20 @@ class CityRenderer:
                 info.append(self.describe(t, self.h[y][x], tiles, rec, cid))
         return comp, info
 
+    def pick_tall(self, info):
+        """The few towers with coloured light round the top, and those with a red
+        warning light: the tallest first, none close to another."""
+        for what, least, gap, most in (("crown", 18, 16, 9), ("warn", 22, 9, 40)):
+            chosen = []
+            for b in sorted((b for b in info if b["kind"] == "tower" and b["levels"] >= least),
+                            key=lambda b: (-b["levels"], b["center"])):
+                x, y = b["center"]
+                if all(math.hypot(x - qx, y - qy) >= gap for qx, qy in chosen):
+                    chosen.append((x, y))
+                    b[what] = 1 + (len(chosen) - 1) % 4
+                    if len(chosen) == most:
+                        break
+
     def nearby_levels(self, mx, my, r=15):
         """Median mapped height (levels) of the buildings within r tiles (300 m),
         or None if fewer than 4 nearby buildings have a mapped height.  Works the
@@ -2014,9 +2028,8 @@ class CityRenderer:
                     ox, oy = self.org
                     (ax, ay), (bx, by) = face[0], face[1]
                     line = [int(ax) + ox, int(ay) + oy, int(bx) + ox, int(by) + oy]
-                    tag = sum(map(ord, self.name)) + cid * 7 if isinstance(cid, int) else x + y
-                    if b["levels"] >= 18 and tag % 5 < 2:       # coloured light round the top at night
-                        self.life.setdefault("strips", []).append([*line, int(h), x + y + 1, 1 + tag // 5 % 5])
+                    if b.get("crown"):                          # coloured light round the top at night
+                        self.life.setdefault("strips", []).append([*line, int(h), x + y + 1, b["crown"]])
                     if self.near_road(x, y):                    # a bright lobby
                         self.life.setdefault("strips", []).append([*line, 0, x + y + 1, 0])
             elif kind == "garage":
@@ -2129,12 +2142,13 @@ class CityRenderer:
                     ln = rng.randint(12, 30)
                     pygame.draw.line(s, (70, 70, 70), (ax, ay), (ax, ay - ln))
                     s.set_at((int(ax), int(ay - ln)), (255, 60, 60))
-                    self.beacon(ax, ay - ln, x, y)
-                else:
+                    if b.get("warn"):
+                        self.beacon(ax, ay - ln, x, y)
+                elif b.get("warn"):
                     ax, ay = p(x + 0.5, y + 0.5, h)
                     s.fill((90, 90, 96), (int(ax), int(ay) - 3, 1, 3))
                     self.beacon(ax, ay - 4, x, y)
-            elif b["levels"] >= 22 and (x, y) == b["center"]:
+            elif b.get("warn") and (x, y) == b["center"]:
                 ax, ay = p(x + 0.5, y + 0.5, h)
                 s.fill((90, 90, 96), (int(ax), int(ay) - 3, 1, 3))
                 self.beacon(ax, ay - 4, x, y)
@@ -2563,7 +2577,6 @@ class CityRenderer:
                 pygame.draw.line(tmp, yellow, (sx, sy - hh), (sx - d * 16, sy - hh - 3), 2)
                 tmp.fill((90, 90, 96), (sx - d * 16 - 2, sy - hh - 3, 4, 4))
                 self.beacon(sx, sy - hh - 9, gx, gy)
-                self.beacon(sx + d * jib, sy - hh + 5, gx, gy)
                 pygame.draw.line(tmp, yellow, (sx, sy - hh - 8), (sx, sy - hh))
                 pygame.draw.line(tmp, (60, 60, 60), (sx, sy - hh - 8), (sx + d * jib, sy - hh + 6))
                 hx = sx + d * int(jib * 0.6)
@@ -2652,7 +2665,7 @@ class CityRenderer:
                 return False
             taken.setdefault((x, y), []).append((gx, gy))
             tall, arm = {0: (6, 0), 1: (9, 2), 2: (11, 3), 3: (5, 0)}[style]
-            metal, d = (62, 66, 72), (lim, 0, 0)
+            metal = (62, 66, 72)
             px = [(sx, sy - k) for k in range(tall)] + [(sx + ax * k, sy - tall) for k in range(arm)]
             if arm:
                 head = [(sx + ax * arm, sy - tall), (sx + ax * (arm + 1), sy - tall)]
@@ -2662,8 +2675,7 @@ class CityRenderer:
             for col, qs in ((metal, px), ((226, 224, 208), head)):
                 for q in qs:
                     if depth.get_at(q)[0] <= lim:
-                        s.set_at(q, col)
-                        depth.set_at(q, d)
+                        s.set_at(q, col)        # (too thin to hide cars: they would flicker)
             out.append([*head[0], *head[1], sx + ax * arm, sy, style, lim])
             return True
 
@@ -2810,6 +2822,7 @@ class CityRenderer:
 
         # pass 2: everything that sticks up, back to front
         comp, info = self.components()
+        self.pick_tall(info)
         rng = self.rng
         for d in range(2 * n - 1):
             for x in range(max(0, d - n + 1), min(n, d + 1)):
@@ -3220,7 +3233,8 @@ class City:
         return any(seg_dist(gx, gy, a, b) < w for a, b, w in self.cover_segs[c])
 
     # light on towers: lobby, then the colours round the top
-    CROWNS = ((255, 214, 150), (255, 244, 220), (255, 190, 90), (110, 190, 255), (235, 120, 200), (130, 235, 170))
+    # (none of them warm or white: that's what shop fronts look like)
+    CROWNS = ((255, 214, 150), (70, 130, 255), (215, 70, 200), (50, 205, 170), (140, 90, 255))
     # street light by kind of lamp: reach in px, colour (side street, street, main road, lantern)
     LAMP_LIGHT = ((13, (255, 186, 104)), (17, (255, 192, 112)), (21, (244, 226, 196)), (11, (255, 206, 132)))
 
@@ -3296,8 +3310,8 @@ class City:
                     continue
                 c = np.array(self.CROWNS[kind])
                 # (down the wall from the top; up the wall and over the pavement from a lobby)
-                for dy in (range(-7, 6) if kind == 0 else range(0, 14)):
-                    k = 1 - abs(dy) / (8 if kind == 0 else 14)
+                for dy in (range(-7, 6) if kind == 0 else range(0, 22)):
+                    k = 1 - abs(dy) / (8 if kind == 0 else 22)
                     qy = py + dy
                     free = depth[px, qy] == lim if dy <= 0 or kind else depth[px, qy] <= lim
                     shine[px[free], qy[free]] = np.maximum(shine[px[free], qy[free]], c * k)
@@ -3318,7 +3332,7 @@ class City:
             glow = np.zeros((W, H, 3), dtype=np.uint8)
             glow[sx, sy] = (236, 196, 120)
             for px, py, c in strips:
-                glow[px, py] = c * 0.8
+                glow[px, py] = c * (0.8 if c[0] == 255 else 0.5)
             lit = key == (250 << 16 | 230 << 8 | 150)
             top = lit.copy()
             top[:, 1:] &= ~lit[:, :-1]
@@ -4983,29 +4997,46 @@ class Saver:
             x, y = int(x), int(y)
             return 0 <= x < W_ and 0 <= y < H_ and depth[x, y] <= lim
 
+        def shed(spr, x0, y0, lim):
+            """Add a patch of light, less whatever part is behind something nearer."""
+            w, h = spr.get_size()
+            if x0 < 0 or y0 < 0 or x0 + w > W_ or y0 + h > H_:
+                return
+            hid = depth[x0:x0 + w, y0:y0 + h] > lim
+            if hid.any():
+                spr = spr.copy()
+                px = pygame.surfarray.pixels3d(spr)
+                px[hid] = 0
+                del px
+            view.blit(spr, (x0 - ix, y0 - iy), special_flags=add)
+
         head, tail = (255, 250, 214), (230, 30, 26)
-        for sx, sy, dx, dy, lim in lamps:
-            ux, uy = dx - dy, (dx + dy) / 2
-            l = math.hypot(ux, uy) or 1
-            ux, uy = ux / l, uy / l
-            if clear(sx, sy, lim) and clear(sx + ux * 7, sy + uy * 7, lim) and \
-                    clear(sx + ux * 14, sy + uy * 14, lim):
-                spr, r = headlight_beam(ux, uy)
-                view.blit(spr, (int(sx) - ix - r, int(sy) - iy - r), special_flags=add)
+        for sx, sy, dx, dy, lim, car in lamps:
+            a = math.atan2((dx + dy) / 2, dx - dy)
+            was = getattr(car, "beam", None)
+            if was is not None and now - was[1] < 0.5:      # swing round bends, don't jump
+                turn = (a - was[0] + math.pi) % (2 * math.pi) - math.pi
+                most = 5 * max(0.0, now - was[1])
+                a = was[0] + max(-most, min(most, turn))
+            car.beam = (a, now)
+            ux, uy = math.cos(a), math.sin(a)
+            spr, r = headlight_beam(ux, uy)
+            shed(spr, int(sx) - r, int(sy) - r, lim)
             self.put(view, int(sx + ux * 2.4), int(sy + uy * 2.4), head, lim)
             self.put(view, int(sx - ux * 2.4), int(sy - uy * 2.4), tail, lim)
         if self.siren and self.siren[0].near and not self.siren[0].hidden:
             car = self.siren[0]
             (sx, sy), _ = car.pos()
-            if clear(sx, sy - 1, car.depth_limit()):
-                f = now * 2.6 % 1.0
-                if f % 0.25 < 0.15:                        # two flashes a side
-                    col = (40, 90, 255) if f < 0.5 else (255, 40, 50)
-                    spots = self.__dict__.setdefault("_spots", {})
-                    if col not in spots:
-                        spots[col] = soft_spot(20, shade(col, 0.5))
-                    view.blit(spots[col], (int(sx) - ix - 20, int(sy) - iy - 10), special_flags=add)
-                    view.fill(mix(col, (255, 255, 255), 0.4), (int(sx) - ix - 1, int(sy) - iy - 3, 2, 1))
+            f = now * 2.6 % 1.0
+            if f % 0.25 < 0.15:                            # two flashes a side
+                col = (40, 90, 255) if f < 0.5 else (255, 40, 50)
+                spots = self.__dict__.setdefault("_spots", {})
+                if col not in spots:
+                    spots[col] = soft_spot(20, shade(col, 0.5))
+                lim = car.depth_limit()
+                shed(spots[col], int(sx) - 20, int(sy) - 10, lim)
+                for k in (-1, 0):
+                    self.put(view, int(sx) + k, int(sy) - 3, mix(col, (255, 255, 255), 0.4), lim)
         for sx, sy, ph in c.beacons:                       # red lights on tall things
             if (now * 0.55 + ph) % 1.0 < 0.5 and self.visible(sx, sy, 2):
                 x, y = sx - ix, sy - iy
@@ -5598,7 +5629,7 @@ class Saver:
             if getattr(c, "hidden", False) or not self.visible(sx, sy, 4):
                 continue
             lim = c.depth_limit()
-            lamps.append((sx, sy, dx, dy, lim))
+            lamps.append((sx, sy, dx, dy, lim, c))
             sdx, sdy = dx - dy, (dx + dy) / 2
             w = 3 if abs(sdx) > abs(sdy) * 1.2 else 2
             bx, by = int(sx) - 1, int(sy) - 1
