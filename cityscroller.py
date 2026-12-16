@@ -14,6 +14,7 @@ xscreensaver hack (draws into $XSCREENSAVER_WINDOW).
                      --hour=0..24 forces the local hour (traffic, lit windows);
                      --weather=rain|snow|clear forces the weather)
 """
+import functools
 import glob
 import json
 import math
@@ -41,7 +42,7 @@ import pygame  # noqa: E402
 
 DATA_DIR = os.path.expanduser("~/.local/share/city-scroller/cities")
 CACHE_DIR = os.path.expanduser("~/.cache/city-scroller")
-RENDER_VERSION = 43
+RENDER_VERSION = 44
 
 TW, TH = 32, 16          # tile diamond size in base pixels
 HW, HH = TW // 2, TH // 2
@@ -4444,7 +4445,102 @@ BOAT_LIGHTS = {"ferry": [(u / 10, 5) for u in range(-7, 7, 2)] + [(-0.2, 9), (0.
 BOAT_SPEED = {"sail": 0.25, "speed": 0.9, "yacht": 0.4, "barge": 0.18, "tug": 0.35}
 
 
-class Boat:
+BOAT_FACINGS = 16
+
+
+@functools.lru_cache(maxsize=None)
+def boat_sprite(kind, seed, facing, moving):
+    """One boat seen from one of 16 directions, drawn from a little 3-D model the first
+    time it is needed.  The middle of the hull is at (width / 2, width / 2 + 20)."""
+    L, B, hull_h, hull_c, deck_c = BOAT_SHAPE[kind]
+    a = facing * 2 * math.pi / BOAT_FACINGS
+    ux, uy = math.cos(a), math.sin(a)
+    vx, vy = -uy, ux
+    size = int(L * 40) + 40
+    at = Proj(1)
+    zx, zy = at(0, 0, 0)
+
+    def p(gx, gy, z):
+        sx, sy = at(gx, gy, z)
+        return sx - zx, sy - zy
+
+    tmp = pygame.Surface((size, size + 20), pygame.SRCALPHA)
+
+    def P(u, v, z):
+        sx, sy = p(ux * u + vx * v, uy * u + vy * v, z)
+        return (sx + size // 2, sy + size // 2 + 20)
+
+    def outline(l, bm, z, bow=0.35):
+        return [P(l / 2, 0, z), P(l / 2 - bow * bm * 2, bm / 2, z), P(-l / 2, bm / 2, z),
+                P(-l / 2, -bm / 2, z), P(l / 2 - bow * bm * 2, -bm / 2, z)]
+
+    foam = (150, 184, 226, 255)
+    if moving:            # wake: two diverging lines from the stern
+        for sgn in (-1, 1):
+            pygame.draw.line(tmp, foam, P(-L / 2, sgn * B / 2, 0), P(-L / 2 - L * 0.9, sgn * B * 1.6, 0))
+        pygame.draw.line(tmp, foam, P(-L / 2, 0, 0), P(-L / 2 - L * 0.5, 0, 0))
+    pygame.draw.polygon(tmp, hull_c + (255,), outline(L, B, 0))
+    pygame.draw.polygon(tmp, deck_c + (255,), outline(L, B, hull_h))
+
+    def cabin(u0, u1, bm, z0, h, side, top):
+        pts0 = [P(u1, bm / 2, z0), P(u0, bm / 2, z0), P(u0, -bm / 2, z0), P(u1, -bm / 2, z0)]
+        pts1 = [P(u1, bm / 2, z0 + h), P(u0, bm / 2, z0 + h), P(u0, -bm / 2, z0 + h), P(u1, -bm / 2, z0 + h)]
+        for i in range(4):
+            pygame.draw.polygon(tmp, side + (255,), [pts0[i], pts0[(i + 1) % 4], pts1[(i + 1) % 4], pts1[i]])
+        pygame.draw.polygon(tmp, top + (255,), pts1)
+
+    if kind == "ferry":
+        cabin(-L * 0.35, L * 0.3, B * 0.8, hull_h, 3, (210, 214, 220), (236, 238, 240))
+        cabin(-L * 0.15, L * 0.15, B * 0.6, hull_h + 3, 2, (60, 80, 120), (220, 224, 230))
+    elif kind == "yacht":
+        cabin(-L * 0.3, L * 0.15, B * 0.7, hull_h, 2, (60, 70, 90), (246, 246, 246))
+        cabin(-L * 0.2, L * 0.02, B * 0.5, hull_h + 2, 2, (60, 70, 90), (246, 246, 246))
+    elif kind == "speed":
+        cabin(-L * 0.05, L * 0.1, B * 0.8, hull_h, 1, (50, 70, 100), (120, 160, 200))
+    elif kind == "tug":
+        cabin(-L * 0.1, L * 0.2, B * 0.6, hull_h, 3, (236, 236, 236), (200, 50, 46))
+        top = P(-L * 0.2, 0, hull_h + 5)
+        pygame.draw.line(tmp, (30, 30, 34, 255), P(-L * 0.2, 0, hull_h), top, 2)
+    elif kind == "barge":
+        cols = ((200, 60, 50), (40, 110, 170), (230, 170, 40), (60, 140, 80), (150, 150, 156))
+        n = 5
+        for i in range(n):
+            u0 = -L * 0.3 + i * L * 0.7 / n
+            c = cols[(i * 3 + seed) % len(cols)]
+            cabin(u0, u0 + L * 0.7 / n * 0.9, B * 0.8, hull_h, 3, shade(c, 0.8), c)
+        cabin(-L * 0.48, -L * 0.36, B * 0.7, hull_h, 6, (236, 236, 236), (210, 210, 210))
+    elif kind == "sail":
+        mast = P(L * 0.05, 0, hull_h)
+        top = P(L * 0.05, 0, hull_h + 16)
+        pygame.draw.line(tmp, (120, 100, 80, 255), mast, top)
+        pygame.draw.polygon(tmp, (252, 252, 250, 255), [top, P(-L * 0.4, 0, hull_h + 1), mast])
+        pygame.draw.polygon(tmp, (236, 236, 240, 255), [P(L * 0.08, 0, hull_h + 13),
+                                                      P(L * 0.45, 0, hull_h + 1), mast])
+    elif kind == "gondola":
+        pygame.draw.line(tmp, (24, 24, 28, 255), P(L / 2, 0, hull_h), P(L / 2 + 0.03, 0, hull_h + 3))
+        g = P(-L * 0.3, 0, hull_h)
+        pygame.draw.line(tmp, (240, 240, 240, 255), g, (g[0], g[1] - 3))
+        tmp.set_at((int(g[0]), int(g[1] - 4)), (230, 200, 160, 255))
+        pygame.draw.line(tmp, (120, 90, 60, 255), (g[0], g[1] - 2), P(-L * 0.5, B, 0))
+    elif kind == "tour":
+        cabin(-L * 0.4, L * 0.35, B * 0.85, hull_h, 2, (170, 210, 230), (210, 232, 242))
+    return tmp
+
+
+class Facing:
+    """A boat's sprite direction: it turns in steps, and only once well past half-way
+    to the next one, so a boat steering to and fro doesn't flicker between two."""
+    facing = None
+
+    def turn_sprite(self, hx, hy):
+        a = math.atan2(hy, hx) * BOAT_FACINGS / (2 * math.pi)
+        if self.facing is None or abs((a - self.facing + BOAT_FACINGS / 2) % BOAT_FACINGS - BOAT_FACINGS / 2) > 0.65:
+            self.facing = round(a) % BOAT_FACINGS
+        a = self.facing * 2 * math.pi / BOAT_FACINGS
+        return math.cos(a), math.sin(a)
+
+
+class Boat(Facing):
     def __init__(self, city, rng, route=None):
         self.city = city
         self.rng = rng
@@ -4568,7 +4664,7 @@ class Boat:
         return self.gx, self.gy, math.cos(self.heading), math.sin(self.heading)
 
 
-class CanalBoat(Mover):
+class CanalBoat(Facing, Mover):
     def __init__(self, city, rng):
         super().__init__(city, city.water_set, rng, rng.uniform(0.25, 0.4))
         self.cur = rng.choice(city.canal_water)
@@ -5598,88 +5694,22 @@ class Saver:
             view.set_at((vx, vy), col)
 
     def draw_boat(self, view, b, gx, gy, hx, hy, lim):
-        """A little 3-D boat at true scale, oriented along its heading, drawn on a
-        scratch surface and then masked by the depth map (bridges, buildings)."""
-        kind = b.kind
-        L, B, hull_h, hull_c, deck_c = BOAT_SHAPE[kind]
-        hl = math.hypot(hx, hy) or 1
-        ux, uy = hx / hl, hy / hl
-        vx, vy = -uy, ux
-        p = self.city.proj
-        cx, cy = p(gx, gy, WATER_Z)
-        size = int(L * 40) + 40
-        ox, oy = int(cx) - size // 2, int(cy) - size // 2 - 20
-        tmp = pygame.Surface((size, size + 20), pygame.SRCALPHA)
-
-        def P(u, v, z):
-            sx, sy = p(gx + ux * u + vx * v, gy + uy * u + vy * v, WATER_Z + z)
-            return (sx - ox, sy - oy)
-
-        def outline(l, bm, z, bow=0.35):
-            return [P(l / 2, 0, z), P(l / 2 - bow * bm * 2, bm / 2, z), P(-l / 2, bm / 2, z),
-                    P(-l / 2, -bm / 2, z), P(l / 2 - bow * bm * 2, -bm / 2, z)]
-
-        foam = (150, 184, 226, 255)
-        if b.speed > 0.2:            # wake: two diverging lines from the stern
-            for sgn in (-1, 1):
-                pygame.draw.line(tmp, foam, P(-L / 2, sgn * B / 2, 0), P(-L / 2 - L * 0.9, sgn * B * 1.6, 0))
-            pygame.draw.line(tmp, foam, P(-L / 2, 0, 0), P(-L / 2 - L * 0.5, 0, 0))
-        pygame.draw.polygon(tmp, hull_c + (255,), outline(L, B, 0))
-        pygame.draw.polygon(tmp, deck_c + (255,), outline(L, B, hull_h))
-
-        def cabin(u0, u1, bm, z0, h, side, top):
-            pts0 = [P(u1, bm / 2, z0), P(u0, bm / 2, z0), P(u0, -bm / 2, z0), P(u1, -bm / 2, z0)]
-            pts1 = [P(u1, bm / 2, z0 + h), P(u0, bm / 2, z0 + h), P(u0, -bm / 2, z0 + h), P(u1, -bm / 2, z0 + h)]
-            for i in range(4):
-                pygame.draw.polygon(tmp, side + (255,), [pts0[i], pts0[(i + 1) % 4], pts1[(i + 1) % 4], pts1[i]])
-            pygame.draw.polygon(tmp, top + (255,), pts1)
-
-        if kind == "ferry":
-            cabin(-L * 0.35, L * 0.3, B * 0.8, hull_h, 3, (210, 214, 220), (236, 238, 240))
-            cabin(-L * 0.15, L * 0.15, B * 0.6, hull_h + 3, 2, (60, 80, 120), (220, 224, 230))
-        elif kind == "yacht":
-            cabin(-L * 0.3, L * 0.15, B * 0.7, hull_h, 2, (60, 70, 90), (246, 246, 246))
-            cabin(-L * 0.2, L * 0.02, B * 0.5, hull_h + 2, 2, (60, 70, 90), (246, 246, 246))
-        elif kind == "speed":
-            cabin(-L * 0.05, L * 0.1, B * 0.8, hull_h, 1, (50, 70, 100), (120, 160, 200))
-        elif kind == "tug":
-            cabin(-L * 0.1, L * 0.2, B * 0.6, hull_h, 3, (236, 236, 236), (200, 50, 46))
-            top = P(-L * 0.2, 0, hull_h + 5)
-            pygame.draw.line(tmp, (30, 30, 34, 255), P(-L * 0.2, 0, hull_h), top, 2)
-        elif kind == "barge":
-            cols = ((200, 60, 50), (40, 110, 170), (230, 170, 40), (60, 140, 80), (150, 150, 156))
-            n = 5
-            for i in range(n):
-                u0 = -L * 0.3 + i * L * 0.7 / n
-                c = cols[(i * 3 + b.seed) % len(cols)]
-                cabin(u0, u0 + L * 0.7 / n * 0.9, B * 0.8, hull_h, 3, shade(c, 0.8), c)
-            cabin(-L * 0.48, -L * 0.36, B * 0.7, hull_h, 6, (236, 236, 236), (210, 210, 210))
-        elif kind == "sail":
-            mast = P(L * 0.05, 0, hull_h)
-            top = P(L * 0.05, 0, hull_h + 16)
-            pygame.draw.line(tmp, (120, 100, 80, 255), mast, top)
-            pygame.draw.polygon(tmp, (252, 252, 250, 255), [top, P(-L * 0.4, 0, hull_h + 1), mast])
-            pygame.draw.polygon(tmp, (236, 236, 240, 255), [P(L * 0.08, 0, hull_h + 13),
-                                                          P(L * 0.45, 0, hull_h + 1), mast])
-        elif kind == "gondola":
-            pygame.draw.line(tmp, (24, 24, 28, 255), P(L / 2, 0, hull_h), P(L / 2 + 0.03, 0, hull_h + 3))
-            g = P(-L * 0.3, 0, hull_h)
-            pygame.draw.line(tmp, (240, 240, 240, 255), g, (g[0], g[1] - 3))
-            tmp.set_at((int(g[0]), int(g[1] - 4)), (230, 200, 160, 255))
-            pygame.draw.line(tmp, (120, 90, 60, 255), (g[0], g[1] - 2), P(-L * 0.5, B, 0))
-        elif kind == "tour":
-            cabin(-L * 0.4, L * 0.35, B * 0.85, hull_h, 2, (170, 210, 230), (210, 232, 242))
-
-        # hide pixels covered by nearer buildings / bridge decks
+        """Blit a boat's sprite, less what is behind nearer buildings and bridge decks."""
+        b.turn_sprite(hx, hy)
+        tmp = boat_sprite(b.kind, b.seed % 5 if b.kind == "barge" else 0, b.facing, b.speed > 0.2)
+        cx, cy = self.city.proj(gx, gy, WATER_Z)
+        w, h = tmp.get_size()
+        ox, oy = int(cx) - w // 2, int(cy) - w // 2 - 20
         depth = self.city.depth
         x0, y0 = max(0, ox), max(0, oy)
-        x1 = min(depth.shape[0], ox + tmp.get_width())
-        y1 = min(depth.shape[1], oy + tmp.get_height())
+        x1, y1 = min(depth.shape[0], ox + w), min(depth.shape[1], oy + h)
         if x1 > x0 and y1 > y0:
-            alpha = pygame.surfarray.pixels_alpha(tmp)
             region = depth[x0:x1, y0:y1] > lim
-            alpha[x0 - ox:x1 - ox, y0 - oy:y1 - oy][region] = 0
-            del alpha
+            if region.any():
+                tmp = tmp.copy()
+                alpha = pygame.surfarray.pixels_alpha(tmp)
+                alpha[x0 - ox:x1 - ox, y0 - oy:y1 - oy][region] = 0
+                del alpha
         view.blit(tmp, (ox - self.ix, oy - self.iy))
 
     def visible(self, sx, sy, m=8):
@@ -5875,7 +5905,8 @@ class Saver:
                     continue
                 lim = int(gx) + int(gy)
                 self.put(view, int(sx), int(sy) - 3, (255, 236, 170), lim)
-                l = math.hypot(hx, hy) or 1
+                hx, hy = b.turn_sprite(hx, hy)
+                l = 1
                 for u, z in BOAT_LIGHTS.get(b.kind, ()):        # cabin windows, and their shimmer below
                     qx, qy = (int(v) for v in p(gx + hx / l * u, gy + hy / l * u, WATER_Z))
                     self.put(view, qx, qy - z + 2, (255, 220, 136), lim)

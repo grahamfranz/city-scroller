@@ -53,7 +53,8 @@ To make calm mode permanent, put `{"calm": true}` in `~/.config/city-scroller/se
 
 The map, daylight, weather and snow cover are real. Traffic, parked cars, beach crowds and
 cattle are estimates based on the surroundings, the climate and the local time. Missing
-building heights are filled in from the neighbours.
+building heights are filled in from the neighbours, and housing areas that have streets on the
+map but no buildings yet get made-up homes.
 
 ## Privacy
 

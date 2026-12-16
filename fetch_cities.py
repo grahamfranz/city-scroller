@@ -786,6 +786,8 @@ def bake(osm, bbox, lat, climate=None):
                 aux[y, x] = 0
                 bids[y, x] = 0
 
+    add_missing_homes(ways, grid, bids, cover, buildings, line_tiles, tproj)
+
     # ---------------------------------------------------------- objects
     objects = []
     # big stretches of land the map says nothing about: fields where there is
@@ -1109,6 +1111,73 @@ def add_climate():
             json.dump(r, f)
         print(f"  {raw}: {'ok' if r['climate'] else 'no climate data'}", flush=True)
         time.sleep(1)
+
+
+def add_missing_homes(ways, grid, bids, cover, buildings, line_tiles, tproj):
+    """Housing the map has streets for but no buildings yet (new estates, places nobody
+    has traced): put homes along the streets and driveways of residential areas that have
+    next to none.  Made up, but there is certainly something there; areas without any
+    way in stay empty.  Blocks of flats where the map says apartments, else houses."""
+    access, drives = set(), set()
+    for tags, _r, _h, geoms in ways:
+        if tags.get("highway") == "service" and tags.get("tunnel") in (None, "no"):
+            for g in geoms:
+                drives.update((int(x), int(y)) for x, y in line_tiles([tproj(p) for p in g]))
+    access |= drives
+    access |= {(int(x), int(y)) for y, x in np.argwhere((grid == PARKING) | (grid == ROAD))}
+    built = np.isin(grid, (RES, COM, IND, CIVIC))
+    near = ((1, 0), (-1, 0), (0, 1), (0, -1))
+    size = grid.shape[0]
+    for tags, rings, _h, _g in ways:
+        if tags.get("landuse") != "residential" or "building" in tags or not rings:
+            continue
+        img = Image.new("L", (size * SS, size * SS), 0)
+        dr = ImageDraw.Draw(img)
+        for r in rings:
+            if len(r) > 2:
+                dr.polygon(r, fill=1)
+        mask = np.array(img).reshape(size, SS, size, SS).mean((1, 3)) > 0.6
+        total = int(mask.sum())
+        if total < 12 or built[mask].sum() > 0.03 * total:
+            continue
+        ys, xs = np.nonzero(mask)
+        around = built[max(0, ys.min() - 6):ys.max() + 7, max(0, xs.min() - 6):xs.max() + 7]
+        if total < 40 and around.mean() > 0.3:
+            continue                            # a gap in the middle of town: leave it be
+        free = {(int(x), int(y)) for y, x in np.argwhere(mask & (grid == LU_RES))} - drives
+        rng = random.Random(f"homes {tags.get('name')} {total} {len(free)}")
+        flats = tags.get("residential") == "apartments" or "apartment" in tags.get("name", "").lower()
+        wall = rng.choice(("#b4694e", "#d8c29a", "#c79a70", "#dcd2bc"))
+        roof = rng.choice(("#7a4a38", "#5a4e48", "#8a4234"))
+
+        def put(tiles, lv, shape, wall=None, roof=None):
+            buildings.append({"lv": lv, "kind": None, "wall": parse_color(wall), "roof": parse_color(roof),
+                              "shape": shape, "part": False, "guessed": True})
+            for x, y in tiles:
+                grid[y, x], bids[y, x], cover[y, x] = RES, len(buildings) - 1, 0.6
+                built[y, x] = True
+                free.discard((x, y))
+                if flats:                       # lawn between the blocks
+                    for dx in (-1, 0, 1):
+                        for dy in (-1, 0, 1):
+                            free.discard((x + dx, y + dy))
+                else:
+                    for dx, dy in near:
+                        free.discard((x + dx, y + dy))
+
+        for x, y in sorted(free, key=lambda t: (t[1] // 3, t[0], t[1])):
+            if (x, y) not in free:
+                continue
+            if not flats:
+                if any((x + dx, y + dy) in access for dx, dy in near) and rng.random() < 0.9:
+                    put([(x, y)], 1.6, None)
+                continue
+            for w, h in rng.sample(((4, 2), (2, 4), (3, 2), (2, 3)), 4):
+                tiles = [(x + i, y + j) for i in range(w) for j in range(h)]
+                if all(t in free for t in tiles) and \
+                        any((a + dx, b + dy) in access for a, b in tiles for dx, dy in near):
+                    put(tiles, 3, "hipped", wall, roof)
+                    break
 
 
 def rebake_all():
