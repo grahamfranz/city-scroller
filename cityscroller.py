@@ -41,7 +41,7 @@ import pygame  # noqa: E402
 
 DATA_DIR = os.path.expanduser("~/.local/share/city-scroller/cities")
 CACHE_DIR = os.path.expanduser("~/.cache/city-scroller")
-RENDER_VERSION = 40
+RENDER_VERSION = 41
 
 TW, TH = 32, 16          # tile diamond size in base pixels
 HW, HH = TW // 2, TH // 2
@@ -2645,8 +2645,9 @@ class CityRenderer:
         taken = {}
         out = self.life["lamps"] = []
 
-        def post(gx, gy, z, ax, style):
-            """ax: which way the arm reaches on screen, -1 or 1"""
+        def post(gx, gy, z, ax, style, aim=None):
+            """ax: which way the arm reaches on screen, -1 or 1; aim: the spot it
+            lights, if not the ground below"""
             x, y = int(gx), int(gy)
             if not (0 <= gx < n and 0 <= gy < n):
                 return False
@@ -2664,7 +2665,7 @@ class CityRenderer:
             if not (8 <= sx < W - 8 and 16 <= sy < H - 2) or depth.get_at((sx, sy - 1))[0] > lim:
                 return False
             taken.setdefault((x, y), []).append((gx, gy))
-            tall, arm = {0: (6, 0), 1: (9, 2), 2: (11, 3), 3: (5, 0)}[style]
+            tall, arm = {0: (6, 0), 1: (9, 2), 2: (11, 3), 3: (5, 0), 4: (19, 1)}[style]
             metal = (62, 66, 72)
             px = [(sx, sy - k) for k in range(tall)] + [(sx + ax * k, sy - tall) for k in range(arm)]
             if arm:
@@ -2676,7 +2677,8 @@ class CityRenderer:
                 for q in qs:
                     if depth.get_at(q)[0] <= lim:
                         s.set_at(q, col)        # (too thin to hide cars: they would flicker)
-            out.append([*head[0], *head[1], sx + ax * arm, sy, style, lim])
+            lx, ly = (int(v) for v in self.p(*aim)) if aim else (sx + ax * arm, sy)
+            out.append([*head[0], *head[1], lx, ly, style, lim])
             return True
 
         for rc, pts in sorted(self.road_lines, key=lambda r: -r[0]):
@@ -2705,6 +2707,8 @@ class CityRenderer:
                             break
                     side = -side
                 carry = t - L
+        for x, y, ax, aim in self.sports_masts(busy):
+            post(x, y, 0, ax, 4, aim)
         # lanterns where people walk: on plazas, and in parks beside a plaza, a pond or
         # a building.  Scattered, never in rows; open lawns and woods stay dark
         spots = []
@@ -2723,6 +2727,43 @@ class CityRenderer:
             if not any((x + dx, y + dy) in used for dx in range(-3, 4) for dy in range(-3, 4)):
                 if post(x + rng.uniform(0.25, 0.75), y + rng.uniform(0.25, 0.75), 0, 1, 3):
                     used.add((x, y))
+
+    def sports_masts(self, busy):
+        """Floodlight masts round some of the sports grounds: at the corners, and
+        along the sides of long ones.  Yields (gx, gy, way the
+        lamps face on screen, the spot they light)."""
+        n = self.n
+        left = {(x, y) for y in range(n) for x in range(n) if self.t[y][x] == PITCH}
+        while left:
+            first = min(left)
+            left.discard(first)
+            todo, ground = [first], []
+            while todo:
+                x, y = todo.pop()
+                ground.append((x, y))
+                for dx, dy in DIRS:
+                    q = (x + dx, y + dy)
+                    if q in left:
+                        left.discard(q)
+                        todo.append(q)
+            if busy[first[1], first[0]] < 0.04 or (first[0] * 7 + first[1] * 3) % 5 > 2 or \
+                    not 3 <= len(ground) <= 80:
+                continue
+            xs, ys = [q[0] for q in ground], [q[1] for q in ground]
+            x0, x1, y0, y1 = min(xs), max(xs) + 1, min(ys), max(ys) + 1
+            us = [0, 1] if x1 - x0 < 6 else [0, 0.5, 1]
+            vs = [0, 1] if y1 - y0 < 6 else [0, 0.5, 1]
+            mid = (x0 + x1 - y0 - y1) / 2                # (screen x goes with x - y)
+            for u in us:
+                for v in vs:
+                    if 0 < u < 1 and 0 < v < 1:
+                        continue
+                    gx, gy = x0 + (x1 - x0) * u, y0 + (y1 - y0) * v
+                    # onto the ground itself if it doesn't reach into this corner
+                    tx, ty = min(ground, key=lambda q: abs(q[0] + 0.5 - gx) + abs(q[1] + 0.5 - gy))
+                    gx, gy = min(tx + 0.94, max(tx + 0.06, gx)), min(ty + 0.94, max(ty + 0.06, gy))
+                    aim = (gx + ((x0 + x1) / 2 - gx) * 0.45, gy + ((y0 + y1) / 2 - gy) * 0.45)
+                    yield gx, gy, 1 if gx - gy < mid else -1, aim
 
     def list_life(self, s, depth, bare, sunners, sand):
         """Note the parking spaces and beach spots that are in plain view, with what
@@ -3247,8 +3288,9 @@ class City:
     # light on towers: lobby, then the colours round the top
     # (none of them warm or white: that's what shop fronts look like)
     CROWNS = ((255, 214, 150), (70, 130, 255), (215, 70, 200), (50, 205, 170), (140, 90, 255))
-    # street light by kind of lamp: reach in px, colour (side street, street, main road, lantern)
-    LAMP_LIGHT = ((13, (255, 186, 104)), (17, (255, 192, 112)), (21, (244, 226, 196)), (11, (255, 206, 132)))
+    # street light by kind of lamp: reach in px, colour (side street, street, main road, lantern, sports ground)
+    LAMP_LIGHT = ((13, (255, 186, 104)), (17, (255, 192, 112)), (21, (244, 226, 196)), (11, (255, 206, 132)),
+                  (50, (196, 208, 218)))
 
     @property
     def lights(self):
@@ -3276,6 +3318,8 @@ class City:
             # 1: light falling on things, as a fraction (of 255) of their daytime colour
             shine = np.zeros((W, H, 3), dtype=np.uint8)
             lamps = np.array(self.life.get("lamps") or np.zeros((0, 8)), dtype=np.int32).reshape(-1, 8)
+            if not 16 <= h < 22.5:
+                lamps = lamps[lamps[:, 6] != 4]         # no game on: the sports ground is dark
             for band, (inner, outer, k) in enumerate(((0.8, 1.0, 0.17), (0.58, 0.8, 0.36), (0.33, 0.58, 0.6),
                                                       (0.0, 0.33, 0.85))):      # dimmest first
                 for style, (reach, col) in enumerate(self.LAMP_LIGHT):
@@ -3299,8 +3343,6 @@ class City:
                     self.uplight(shine, LANDMARK, (255, 188, 108))
                 if 17 <= h < 23:
                     self.uplight(shine, STADIUM, (196, 210, 235))
-            if 16 <= h < 22.5:
-                self.floodlit(shine)
             # shop windows spill onto the pavement
             sx, sy = where(SHOP_GLASS)
             if h >= 23.5 or h < 6:                      # most have closed
@@ -3431,35 +3473,6 @@ class City:
                 up = np.where(m, np.where(below, up + 1, start), 0)
                 shine[cols[m], y] = fall[np.minimum(up[m], 79)]
             below = m
-
-    def floodlit(self, shine):
-        """Evening games: light up some of the sports grounds."""
-        n = self.n
-        left = {(x, y) for y in range(n) for x in range(n) if self.tiles[y][x] == PITCH}
-        busy = built_up(self.data) if left else None
-        while left:
-            todo = [min(left)]
-            left.discard(todo[0])
-            first, ground = todo[0], []
-            while todo:
-                x, y = todo.pop()
-                ground.append((x, y))
-                for dx, dy in DIRS:
-                    q = (x + dx, y + dy)
-                    if q in left:
-                        left.discard(q)
-                        todo.append(q)
-            if busy[first[1], first[0]] < 0.04 or (first[0] * 7 + first[1] * 3) % 5 > 2 or len(ground) > 80:
-                continue
-            for x, y in ground:
-                sx, sy = (int(v) for v in self.proj(x, y))
-                for r in range(TH):                      # the tile's diamond, row by row
-                    half = 2 * (r + 1 if r < HH else TH - r)
-                    if not 0 <= sy + r < shine.shape[1]:
-                        continue
-                    row = slice(max(0, sx - half), sx + half)
-                    free = self.depth[row, sy + r] <= x + y + 1
-                    shine[row, sy + r][free] = (138, 146, 150)
 
     BOATING_MIN = 250        # tiles (10 ha): smaller ponds and lakes get no boats
 
