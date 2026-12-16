@@ -57,6 +57,7 @@ BRIDGE_FLAG = 4
 RES_TAGS = {"house", "residential", "apartments", "detached", "semidetached_house",
             "terrace", "bungalow", "dormitory", "cabin", "farm"}
 COM_TAGS = {"commercial", "retail", "office", "hotel", "supermarket", "kiosk", "mall"}
+BUSY_SHOPS = {"supermarket", "wholesale", "mall", "department_store", "doityourself", "general", "hardware"}
 IND_TAGS = {"industrial", "warehouse", "factory", "manufacture", "hangar", "storage_tank",
             "service", "garage", "garages", "transportation", "parking"}
 CIVIC_TAGS = {"church", "cathedral", "chapel", "school", "university", "hospital", "public",
@@ -526,6 +527,35 @@ def bake(osm, bbox, lat, climate=None):
             return "garage"
         return None
 
+    retail_land = [[(min(p[0] for p in r), min(p[1] for p in r), max(p[0] for p in r), max(p[1] for p in r)), r]
+                   for t, rings, _h, _g in ways if t.get("landuse") == "retail" for r in rings if len(r) > 2]
+
+    def on_retail_land(rings):
+        pts = [p for r in rings for p in r]
+        if not pts:
+            return False
+        x, y = sum(p[0] for p in pts) / len(pts), sum(p[1] for p in pts) / len(pts)
+        for (x0, y0, x1, y1), r in retail_land:
+            if x0 <= x <= x1 and y0 <= y <= y1:
+                inside = False
+                for (ax, ay), (bx, by) in zip(r, r[1:] + r[:1]):
+                    if (ay > y) != (by > y) and x < (bx - ax) * (y - ay) / (by - ay) + ax:
+                        inside = not inside
+                if inside:
+                    return True
+        return False
+
+    def shop_of(tags, rings):
+        """How many customers a building draws for its size: 2 groceries, warehouse clubs,
+        malls and the like, 1 other shops, 0 not a shop."""
+        b, shop = tags.get("building"), tags.get("shop")
+        if shop in BUSY_SHOPS or b in ("supermarket", "mall"):
+            return 2
+        if shop not in (None, "no", "vacant") or b == "retail":
+            return 1
+        return int(b in ("yes", "commercial") and not tags.get("amenity") and not tags.get("office")
+                   and not tags.get("tourism") and on_retail_land(rings))
+
     def add_building(tags, rings, is_part):
         b = tags.get("building")
         z = None
@@ -553,6 +583,9 @@ def bake(osm, bbox, lat, climate=None):
             "shape": tags.get("roof:shape"),
             "part": is_part,
         }
+        shop = 0 if is_part else shop_of(tags, rings)
+        if shop:
+            rec["shop"] = shop
         buildings.append(rec)
         idx = len(buildings) - 1
         for r in rings:

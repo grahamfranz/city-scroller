@@ -41,7 +41,7 @@ import pygame  # noqa: E402
 
 DATA_DIR = os.path.expanduser("~/.local/share/city-scroller/cities")
 CACHE_DIR = os.path.expanduser("~/.cache/city-scroller")
-RENDER_VERSION = 42
+RENDER_VERSION = 43
 
 TW, TH = 32, 16          # tile diamond size in base pixels
 HW, HH = TW // 2, TH // 2
@@ -84,6 +84,7 @@ WATER_C = (40, 92, 168)
 WATER_L = (70, 128, 200)
 SAND = (214, 196, 140)
 ASPHALT = (74, 74, 78)
+BAY_LINE = (200, 200, 190)          # between parking spaces
 ASPHALT_HW = (64, 64, 70)
 SIDEWALK = (172, 170, 162)
 PLAZA_C = (184, 176, 160)
@@ -97,6 +98,7 @@ BRICK = [(160, 82, 62), (178, 104, 76), (140, 76, 64), (196, 150, 112), (150, 13
 STONE = [(222, 216, 200), (206, 196, 176), (232, 228, 220), (214, 190, 150), (200, 170, 130)]
 COM_WALLS = [(112, 148, 182), (88, 124, 160), (150, 160, 170), (120, 160, 160),
              (176, 168, 150), (96, 110, 130), (190, 186, 176), (70, 96, 120)]
+STORE_WALLS = [(206, 198, 180), (190, 178, 158), (214, 210, 200), (184, 182, 176), (196, 168, 140)]
 IND_WALLS = [(176, 160, 128), (150, 144, 136), (168, 150, 110), (130, 130, 124),
              (180, 120, 90)]
 CIVIC_ROOFS = [(96, 160, 140), (90, 140, 128), (150, 60, 50), (110, 110, 120)]
@@ -462,14 +464,25 @@ MAX_CARS = 1800
 
 def parking_use(data):
     """For each parking tile: (lot number, cars wanted per space by shops and offices,
-    by homes, by industry, by a beach)."""
+    by homes, by industry, by a beach, customers per space of big stores)."""
     import numpy as np
     t, h = np.asarray(data["tiles"]), floor_map(data)
+    # big low stores draw far more cars than their floor space would as offices
+    trade = np.zeros(t.shape)
+    recs, bids = data.get("buildings") or [], data.get("bids")
+    if bids and any(b and b.get("shop") for b in recs):
+        kind = np.array([b.get("shop", 0) if b and b["lv"] <= 3 else 0 for b in recs])
+        bids = np.asarray(bids)
+        size = np.bincount(bids.ravel(), minlength=len(recs))
+        kind[size[:len(recs)] < 4] = 0                  # (corner shops: people walk)
+        trade = np.array((0, 10.0, 18.0))[kind[bids]] * np.isin(t, list(BUILDING))
+        h = np.where(trade > 0, 0, h)
     lots = t == PARKING
     supply = np.maximum(box_sum(lots, 8) * 12, 12)
     want = [box_sum(np.where(np.isin(t, kinds), h, 0), 8) * k / supply
             for kinds, k in (((COM, CIVIC), 5.0), ((RES,), 2.0), ((IND,), 2.5))]
     want.append(box_sum(beach_busy(data), 10) * 3.0 / supply)
+    want.append(box_sum(trade, 8) / supply)
     ids, todo, out = {}, {(int(x), int(y)) for y, x in np.argwhere(lots)}, []
     while todo:
         body, stack = [], [todo.pop()]
@@ -1651,7 +1664,7 @@ class CityRenderer:
 
     def parking(self, s, x, y):
         """Empty bays; City.park_cars fills them to suit the hour."""
-        line_c = (200, 200, 190)
+        line_c = BAY_LINE
         for d, (u0, v0, u1, v1) in (((1, 0), (1, 0, 1, 1)), ((-1, 0), (0, 0, 0, 1)),
                                     ((0, 1), (0, 1, 1, 1)), ((0, -1), (0, 0, 1, 0))):
             if self.tile(x + d[0], y + d[1]) not in (PARKING, ROAD):
@@ -1872,7 +1885,13 @@ class CityRenderer:
         lv = (rec or {}).get("lv") or h
         guessed = not lv
         near = self.nearby_levels(mx, my) if guessed and zone in (RES, COM) and not kind else None
-        if guessed and near:
+        # a big shop on one floor: supermarket, furniture store, warehouse club.  (In the
+        # middle of a city one with no mapped height is as tall as its neighbours.)
+        store = bool(rec and rec.get("shop")) and zone == COM and not kind and len(tiles) >= 8 and \
+            (near is None or near < 3.5 if guessed else lv <= 2)
+        if store:
+            lv = 2
+        elif guessed and near:
             # like the neighbours whose heights are mapped (Copacabana's towers,
             # a street of row houses), give or take
             lv = max(1.6, round(near * rng.uniform(0.75, 1.2), 1))
@@ -1907,6 +1926,11 @@ class CityRenderer:
             b["kind"] = "stadium"
             b["walls"] = wall or (200, 200, 196)
             b["roof"] = roof or (180, 180, 176)
+        elif store:
+            b["kind"] = "store"
+            b["walls"] = wall or rng.choice(STORE_WALLS)
+            b["roof"] = roof or rng.choice(((196, 194, 186), (178, 178, 174), (206, 200, 186)))
+            b["band"] = rng.choice(AWNINGS)
         elif kind in ("hospital", "station", "greenhouse", "garage"):
             b["kind"] = kind
             b["walls"] = wall or {"hospital": (236, 236, 232), "station": rng.choice(STONE),
@@ -2007,7 +2031,7 @@ class CityRenderer:
         wr = random.Random(hash((self.name, x, y)))
         win_kind = {"tower": "tower", "apt": "apt", "civic": "apt", "hospital": "apt",
                     "church": None, "mosque": None, "temple": None, "stadium": None,
-                    "station": "apt", "greenhouse": None, "garage": None, "ind": None,
+                    "station": "apt", "greenhouse": None, "garage": None, "ind": None, "store": None,
                     "house": None}[kind]
         for face, visible, col, litf in ((lf, not same(x, y + 1), left_c, 1.0),
                                          (rf, not same(x + 1, y), right_c, 0.7)):
@@ -2028,6 +2052,17 @@ class CityRenderer:
                         self.life.setdefault("strips", []).append([*line, int(h), x + y + 1, b["crown"]])
                     if self.near_road(x, y):                    # a bright lobby
                         self.life.setdefault("strips", []).append([*line, 0, x + y + 1, 0])
+            elif kind == "store":
+                # plain walls with a painted band, and a wide glass entrance in the middle
+                (ax, ay), (bx, by) = face[0], face[1]
+                band = b["band"] if face is lf else shade(b["band"], 0.8)
+                pygame.draw.line(s, band, (ax, ay - h + 2), (bx, by - h + 2), 2)
+                if (x == b["center"][0]) if face is lf else (y == b["center"][1]):
+                    n = int(abs(bx - ax))
+                    for i in range(2, n - 2):
+                        fx, fy = int(ax + (bx - ax) * i / n), int(ay + (by - ay) * i / n)
+                        s.fill(band, (fx, fy - 6, 1, 2))
+                        s.fill(shade(col, 0.45) if i % 4 == 0 else SHOP_GLASS, (fx, fy - 4, 1, 4))
             elif kind == "garage":
                 for k in range(4, int(h) - 1, 5):
                     pygame.draw.line(s, (60, 60, 64), (face[0][0], face[0][1] - k), (face[1][0], face[1][1] - k), 2)
@@ -2204,6 +2239,9 @@ class CityRenderer:
                 self.water_tank(s, x + 0.55, y + 0.5, h)
             elif r < 0.12:
                 self.sub(s, x, y, h, self.sc((80, 140, 70)), 0.25, 0.25, 0.7, 0.7)   # roof garden
+        elif kind == "store":
+            if (x + 2 * y) % 5 == 0 and rng.random() < 0.6:          # skylights
+                self.sub(s, x, y, h, (150, 176, 190), 0.3, 0.4, 0.7, 0.6)
         elif kind == "ind":
             for i in range(3):
                 u = 0.2 + i * 0.25
@@ -2831,7 +2869,8 @@ class CityRenderer:
             order = walk + rng.random() * 1.6 if rng.random() > 0.06 else rng.random() * 11
             col = rng.randrange(len(CAR_COLORS))
             # still the colour it was painted, and no road laid across it?
-            seen = s.get_at((sx, sy))[:3] == c and max(abs(a - b) for a, b in zip(c, ASPHALT)) < 12
+            # (the middle of a narrow bay may fall on its painted line)
+            seen = s.get_at((sx, sy))[:3] == c and (c == BAY_LINE or max(abs(a - b) for a, b in zip(c, ASPHALT)) < 12)
             bays[ids[(x, y)]].append((order, sx, sy, col if seen else -1))
         # (lots a long way from any building are the overflow: emptier)
         self.life["lots"] = [[use, round(rng.uniform(0.6, 1.25) * max(0.15, math.exp(-d / 4)), 2),
@@ -3270,12 +3309,17 @@ class City:
         plant = curve(h, ((0, .12), (6, .3), (8, .9), (15, .85), (18, .25), (24, .12)))
         if weekend:
             work, home, plant = work * 0.75, max(home, 0.7), plant * 0.25
+        shopping = curve(h, ((6, .02), (9, .35), (11, .8), (13, 1), (17, 1), (19, .7), (20.5, .4), (22, .1), (23, .02)))
+        if not weekend:
+            shopping *= 0.85
         sun = self.beach_crowd(None)
         s = self.surface
         self.parked = 0
-        for (com, res, ind, beach), luck, bays in self.life.get("lots", ()):
+        for (com, res, ind, beach, trade), luck, bays in self.life.get("lots", ()):
             x = (com * work + res * home + ind * plant + beach * sun) * luck
             full = 0.94 * (1 - math.exp(-0.55 * x ** 0.6))
+            shoppers = min(0.92, trade * shopping * math.sqrt(luck))
+            full = 1 - (1 - full) * (1 - shoppers)
             for sx, sy, col in bays[:int(len(bays) * full + 0.5)]:
                 if col >= 0:
                     c = CAR_COLORS[col]
