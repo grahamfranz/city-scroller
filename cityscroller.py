@@ -4037,8 +4037,9 @@ class Fireworks:
                 n = rng.randint(55, 85)
                 sp = rng.uniform(90, 140)
                 self.shells.append({
-                    "t0": now, "x": x, "y0": sv.vh * rng.uniform(0.75, 1.0),
-                    "y1": sv.vh * rng.uniform(0.12, 0.4), "rise": rng.uniform(0.9, 1.4),
+                    "t0": now, "x": sv.cam[0] + x,      # over one spot in the city, so places on the map
+                    "y0": sv.cam[1] + sv.vh * rng.uniform(0.75, 1.0),
+                    "y1": sv.cam[1] + sv.vh * rng.uniform(0.12, 0.4), "rise": rng.uniform(0.9, 1.4),
                     "col": rng.choice(self.COLS), "col2": rng.choice(self.COLS),
                     "parts": [(math.cos(a) * v, math.sin(a) * v) for a, v in
                               ((rng.uniform(0, 2 * math.pi), sp * rng.uniform(0.6, 1.0)) for _ in range(n))],
@@ -4047,7 +4048,9 @@ class Fireworks:
 
     def draw(self, view, now):
         add = pygame.BLEND_RGB_ADD
+        ix, iy = self.saver.ix, self.saver.iy
         for sh in self.shells:
+            sh = dict(sh, x=sh["x"] - ix, y0=sh["y0"] - iy, y1=sh["y1"] - iy)
             a = now - sh["t0"]
             if a < sh["rise"]:                                  # the rising shell
                 f = a / sh["rise"]
@@ -4137,11 +4140,33 @@ class Visitor:
             if not (-60 < self.x < vw + 60 and -60 < self.y < vh + 60):
                 self.done = True
 
-    def draw(self, view, now, tint, night):
-        x, y = int(self.x), int(self.y)
+    SIZE, AT = (104, 120), (52, 40)      # the picture, and where in it the thing itself is
+
+    def draw(self, screen, scale, now, tint, night, clouds):
+        """Straight onto the screen: it crosses the screen, not the map, so on the
+        map's pixel grid it would be tugged back and forth as the map scrolls.
+        clouds: (sprite, x, y) in view pixels, to pass in front of it."""
+        pic = pygame.Surface(self.SIZE, pygame.SRCALPHA)
+        self.paint(pic, now, tint, night)
+        left, top = self.x - self.AT[0], self.y - self.AT[1]
+        if self.kind == "balloon":
+            top += math.sin(now * 0.8) * 1.5
+        here = pygame.Rect((int(left), int(top)), self.SIZE)
+        over = [c for c in clouds if here.colliderect(c[0].get_rect(topleft=(int(c[1]), int(c[2]))))]
+        if over:
+            shape = pygame.surfarray.array_alpha(pic)
+            for spr, cx, cy in over:
+                pic.blit(spr, (int(cx - left), int(cy - top)))
+            alpha = pygame.surfarray.pixels_alpha(pic)
+            alpha[:] = shape
+            del alpha
+        screen.blit(pygame.transform.scale(pic, (self.SIZE[0] * scale, self.SIZE[1] * scale)),
+                    (math.floor(left * scale), math.floor(top * scale)))
+
+    def paint(self, view, now, tint, night):
+        x, y = self.AT
         T = lambda c: tinted(c, tint)
         if self.kind == "balloon":
-            y += int(math.sin(now * 0.8) * 1.5)
             pygame.draw.ellipse(view, T(self.c1), (x - 10, y - 27, 20, 24))
             pygame.draw.ellipse(view, T(self.c2), (x - 4, y - 27, 8, 24))
             pygame.draw.polygon(view, T(self.c1), [(x - 9, y - 9), (x + 9, y - 9), (x + 3, y), (x - 3, y)])
@@ -5975,8 +6000,6 @@ class Saver:
                 fl.draw(view, now, tint)
         if self.plane and night > 0.4:
             self.plane.draw(view, now, ix, iy)
-        if getattr(self, "visitor", None):
-            self.visitor.draw(view, now, tint, night)
         if getattr(self, "fw", None) and self.fw.shells:
             self.fw.draw(view, now)
         for cl in self.clouds:      # clouds last: above the lights, pre-tinted
@@ -5987,6 +6010,8 @@ class Saver:
         pygame.transform.scale(view, (view.get_width() * s, view.get_height() * s),
                                self.buf.subsurface((0, 0, view.get_width() * s, view.get_height() * s)))
         self.screen.blit(self.buf, (-int(fx * s), -int(fy * s)))
+        if getattr(self, "visitor", None):
+            self.visitor.draw(self.screen, s, now, tint, night, [(cl.lit, cl.x - cx, cl.y - cy) for cl in self.clouds])
         if self.weather in ("rain", "storm"):
             self.draw_rain(self.screen, now)
 
