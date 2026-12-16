@@ -11,6 +11,8 @@ and lit for the actual time, season and weather in each place.
   follow the current weather.
 - **Things going on.** Traffic, trains, ferries and boats, grazing cattle, fountains, busy
   beaches, birds, and the odd hot-air balloon.
+- **Proper nights.** Street lamps, headlights, floodlit landmarks and reflections in the
+  water, with fewer lit windows as it gets late.
 - **Anywhere you like.** Add any place by name and coordinates.
 
 ## Getting started
@@ -41,7 +43,7 @@ commit, and run `./fetch_cities.py`.
 |---|---|
 | `--fullscreen` | Fill the screen |
 | `--scale=3` | Chunkier pixels |
-| `--calm` | No people, birds or sky visitors |
+| `--calm` | No people, birds, sky visitors, planes, emergency vehicles or fireflies |
 | `--prerender` | Draw every map ahead of time |
 | `--snapshot out.png Amsterdam` | Save one frame; add `--sun=-12`, `--hour=8`, `--season=autumn` or `--weather=rain` to set the scene |
 

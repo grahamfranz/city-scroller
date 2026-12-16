@@ -11,6 +11,7 @@ xscreensaver hack (draws into $XSCREENSAVER_WINDOW).
     cityscroller.py --snapshot OUT.png [CITY] [--full] [--sun=DEG]   render one view to a PNG
                     (--sun forces the sun elevation, e.g. --sun=-12 for night;
                      --season=spring|summer|autumn|winter|snow forces the season;
+                     --hour=0..24 forces the local hour (traffic, lit windows);
                      --weather=rain|snow|clear forces the weather)
 """
 import glob
@@ -40,7 +41,7 @@ import pygame  # noqa: E402
 
 DATA_DIR = os.path.expanduser("~/.local/share/city-scroller/cities")
 CACHE_DIR = os.path.expanduser("~/.cache/city-scroller")
-RENDER_VERSION = 37
+RENDER_VERSION = 38
 
 TW, TH = 32, 16          # tile diamond size in base pixels
 HW, HH = TW // 2, TH // 2
@@ -56,6 +57,7 @@ BUILDING = {RES, COM, IND, CIVIC}
 ROADLIKE = {ROAD, HIGHWAY}
 WATERY = {WATER}
 BRIDGE_FLAG = 4
+LANDMARK, STADIUM = 1, 2     # marks in the depth picture's green channel
 DIRS = ((1, 0), (-1, 0), (0, 1), (0, -1))
 
 
@@ -679,29 +681,34 @@ class CityRenderer:
             pygame.draw.line(s, (236, 240, 246), (sx - r + 1, cy - r + 2), (sx + r - 2, cy - r + 2))
             pygame.draw.line(s, (236, 240, 246), (sx - 1, cy - r + 1), (sx + 1, cy - r + 1))
 
-    def stamp(self, s, depth, left, top, w, h, dval, draw):
+    org = (0, 0)         # where the surface being drawn on sits on the map
+
+    def stamp(self, s, depth, left, top, w, h, dval, draw, mark=0):
         """Draw via a temporary surface so the drawn pixels can also be written
-        to the depth map (used to hide cars/boats behind tall things)."""
+        to the depth map (used to hide cars/boats behind tall things).  mark goes
+        into its green channel: LANDMARK and STADIUM are floodlit at night."""
         key = (255, 0, 255)
         tmp = pygame.Surface((w, h))
         tmp.fill(key)
         tmp.set_colorkey(key)
         self.p.ox -= left
         self.p.oy -= top
+        self.org = (left, top)
         try:
             draw(tmp)
         finally:
+            self.org = (0, 0)
             self.p.ox += left
             self.p.oy += top
         s.blit(tmp, (left, top))
         v = max(0, min(255, dval))
         m = pygame.mask.from_surface(tmp)
-        depth.blit(m.to_surface(setcolor=(v, v, v, 255), unsetcolor=(0, 0, 0, 0)), (left, top))
+        depth.blit(m.to_surface(setcolor=(v, mark, 0, 255), unsetcolor=(0, 0, 0, 0)), (left, top))
 
-    def stamp_tile(self, s, depth, x, y, height_px, draw, pad=8):
+    def stamp_tile(self, s, depth, x, y, height_px, draw, pad=8, mark=0):
         left = int(self.p(x, y + 1)[0]) - pad
         top = int(self.p(x, y)[1] - height_px) - 70
-        self.stamp(s, depth, left, top, TW + 2 * pad, int(height_px) + TH + 84, x + y + 1, draw)
+        self.stamp(s, depth, left, top, TW + 2 * pad, int(height_px) + TH + 84, x + y + 1, draw, mark)
 
     # ======================================================= street network
     def street_base(self, x, y):
@@ -1997,12 +2004,21 @@ class CityRenderer:
                     aw = b["rng"].choice(AWNINGS) if "aw" not in b else b["aw"]
                     b["aw"] = aw
                     pygame.draw.line(s, aw, (face[0][0], face[0][1] - 4), (face[1][0], face[1][1] - 4), 2)
-                    pygame.draw.line(s, (240, 220, 160), (face[0][0], face[0][1] - 1),
+                    pygame.draw.line(s, SHOP_GLASS, (face[0][0], face[0][1] - 1),
                                      (face[1][0], face[1][1] - 1))
                     start = 8
                 self.windows(s, face[0], face[1], h, col, b["lit"] * litf, wr,
                              3 if win_kind == "tower" else 4, win_kind, start)
                 self.neon_sign(s, x, y, b, face, h, wr)
+                if kind == "tower":
+                    ox, oy = self.org
+                    (ax, ay), (bx, by) = face[0], face[1]
+                    line = [int(ax) + ox, int(ay) + oy, int(bx) + ox, int(by) + oy]
+                    tag = sum(map(ord, self.name)) + cid * 7 if isinstance(cid, int) else x + y
+                    if b["levels"] >= 18 and tag % 5 < 2:       # coloured light round the top at night
+                        self.life.setdefault("strips", []).append([*line, int(h), x + y + 1, 1 + tag // 5 % 5])
+                    if self.near_road(x, y):                    # a bright lobby
+                        self.life.setdefault("strips", []).append([*line, 0, x + y + 1, 0])
             elif kind == "garage":
                 for k in range(4, int(h) - 1, 5):
                     pygame.draw.line(s, (60, 60, 64), (face[0][0], face[0][1] - k), (face[1][0], face[1][1] - k), 2)
@@ -2016,6 +2032,11 @@ class CityRenderer:
             elif kind == "house":
                 mx, my = ((face[0][0] + face[1][0]) / 2, (face[0][1] + face[1][1]) / 2)
                 s.fill((70, 60, 50) if face is lf else shade(right_c, 0.6), (int(mx) - 1, int(my) - 5, 2, 4))
+                for f in (0.24, 0.8):
+                    wx = int(face[0][0] + (face[1][0] - face[0][0]) * f) - 1
+                    wy = int(face[0][1] + (face[1][1] - face[0][1]) * f) - 5
+                    s.fill(HOUSE_WINDOW, (wx, wy, 2, 2))
+                    self.life.setdefault("homes", []).append([wx + self.org[0], wy + self.org[1]])
             elif kind == "stadium":
                 for k in range(3, int(h) - 1, 3):
                     pygame.draw.line(s, shade(col, 0.82), (face[0][0], face[0][1] - k), (face[1][0], face[1][1] - k))
@@ -2108,6 +2129,15 @@ class CityRenderer:
                     ln = rng.randint(12, 30)
                     pygame.draw.line(s, (70, 70, 70), (ax, ay), (ax, ay - ln))
                     s.set_at((int(ax), int(ay - ln)), (255, 60, 60))
+                    self.beacon(ax, ay - ln, x, y)
+                else:
+                    ax, ay = p(x + 0.5, y + 0.5, h)
+                    s.fill((90, 90, 96), (int(ax), int(ay) - 3, 1, 3))
+                    self.beacon(ax, ay - 4, x, y)
+            elif b["levels"] >= 22 and (x, y) == b["center"]:
+                ax, ay = p(x + 0.5, y + 0.5, h)
+                s.fill((90, 90, 96), (int(ax), int(ay) - 3, 1, 3))
+                self.beacon(ax, ay - 4, x, y)
         elif kind == "apt":
             r = rng.random()
             if r < 0.05:
@@ -2281,6 +2311,11 @@ class CityRenderer:
         self.quad(s, [p(x1, y0, z), p(x1, y1, z), p(x1, y1, z + h), p(x1, y0, z + h)], shade(c, 0.75))
         self.quad(s, [p(x0, y0, z + h), p(x1, y0, z + h), p(x1, y1, z + h), p(x0, y1, z + h)],
                   shade(c, 1.15))
+
+    def beacon(self, sx, sy, gx, gy):
+        """Note a red aircraft warning light (blinks at night)."""
+        self.life.setdefault("beacons", []).append(
+            [int(sx) + self.org[0], int(sy) + self.org[1], int(gx) + int(gy) + 1])
 
     def water_tank(self, s, gx, gy, z):
         sx, sy = self.p(gx, gy, z)
@@ -2495,6 +2530,8 @@ class CityRenderer:
                     w = max(0, int(2 * (1 - k / hh)))
                     pygame.draw.line(tmp, (130, 130, 136), (sx - w, sy - k), (sx + w, sy - k))
                 tmp.set_at((sx, sy - hh - 1), (255, 60, 60))
+                if hm >= 45:
+                    self.beacon(sx, sy - hh - 1, gx, gy)
             elif kind == "lighthouse":
                 for k in range(hh):
                     w = 3 if k < hh * 0.6 else 2
@@ -2502,10 +2539,13 @@ class CityRenderer:
                     tmp.fill(col, (sx - w, sy - k, 2 * w, 1))
                 tmp.fill((40, 40, 44), (sx - 3, sy - hh - 4, 6, 4))
                 tmp.fill((255, 230, 120), (sx - 2, sy - hh - 3, 4, 2))
+                self.life.setdefault("lighthouses", []).append([sx + self.org[0], sy + self.org[1] - hh - 2])
                 pygame.draw.polygon(tmp, (200, 50, 46), [(sx - 3, sy - hh - 4), (sx + 3, sy - hh - 4),
                                                          (sx, sy - hh - 7)])
             elif kind == "chimney":
                 self.chimney(tmp, gx, gy, 0, hh)
+                if hm >= 45:
+                    self.beacon(sx, sy - hh - 2, gx, gy)
             elif kind == "water_tower":
                 for dx in (-4, -1, 2, 4):
                     pygame.draw.line(tmp, (90, 90, 96), (sx + dx, sy), (sx + dx // 2, sy - hh + 8))
@@ -2522,6 +2562,8 @@ class CityRenderer:
                 pygame.draw.line(tmp, yellow, (sx, sy - hh), (sx + d * jib, sy - hh + d * 0 + 6), 2)
                 pygame.draw.line(tmp, yellow, (sx, sy - hh), (sx - d * 16, sy - hh - 3), 2)
                 tmp.fill((90, 90, 96), (sx - d * 16 - 2, sy - hh - 3, 4, 4))
+                self.beacon(sx, sy - hh - 9, gx, gy)
+                self.beacon(sx + d * jib, sy - hh + 5, gx, gy)
                 pygame.draw.line(tmp, yellow, (sx, sy - hh - 8), (sx, sy - hh))
                 pygame.draw.line(tmp, (60, 60, 60), (sx, sy - hh - 8), (sx + d * jib, sy - hh + 6))
                 hx = sx + d * int(jib * 0.6)
@@ -2570,6 +2612,93 @@ class CityRenderer:
     def spot(self, gx, gy):
         sx, sy = self.p(gx, gy, 0)
         return int(sx), int(sy)
+
+    def street_lamps(self, s, depth):
+        """Lamp posts along the streets and in town parks.  Tall ones with a long
+        arm on main roads, lanterns in side streets and parks; out in the country
+        only near junctions.  life["lamps"]: where each sheds its light."""
+        n = self.n
+        W, H = s.get_size()
+        busy = built_up(self.data)
+        crossings = {}
+        ends = {}
+        for rc, pts in self.road_lines:
+            for i, q in enumerate(pts):
+                k = (round(q[0], 2), round(q[1], 2))
+                ends[k] = ends.get(k, 0) + (1 if i in (0, len(pts) - 1) else 2)
+        for (x, y), c in ends.items():
+            if c > 2:
+                crossings.setdefault((int(x), int(y)), []).append((x, y))
+        taken = {}
+        out = self.life["lamps"] = []
+
+        def post(gx, gy, z, ax, style):
+            """ax: which way the arm reaches on screen, -1 or 1"""
+            x, y = int(gx), int(gy)
+            if not (0 <= gx < n and 0 <= gy < n):
+                return False
+            t = self.t[y][x]
+            if t in BUILDING or (t in (WATER, POOL) and not self.is_bridge(x, y)):
+                return False
+            if any(abs(qx - gx) + abs(qy - gy) < 0.75 for dx in (-1, 0, 1) for dy in (-1, 0, 1)
+                   for qx, qy in taken.get((x + dx, y + dy), ())):
+                return True                     # (carriageways side by side share theirs)
+            if any(seg_dist(gx, gy, a, b) < w + 0.03 for a, b, w, _ in self.seg_index.get((x, y), ())) or \
+                    any(seg_dist(gx, gy, a, b) < 0.08 for a, b in self.rail_index.get((x, y), ())):
+                return False
+            sx, sy = (int(v) for v in self.p(gx, gy, z))
+            lim = x + y + 1
+            if not (8 <= sx < W - 8 and 16 <= sy < H - 2) or depth.get_at((sx, sy - 1))[0] > lim:
+                return False
+            taken.setdefault((x, y), []).append((gx, gy))
+            tall, arm = {0: (6, 0), 1: (9, 2), 2: (11, 3), 3: (5, 0)}[style]
+            metal, d = (62, 66, 72), (lim, 0, 0)
+            px = [(sx, sy - k) for k in range(tall)] + [(sx + ax * k, sy - tall) for k in range(arm)]
+            if arm:
+                head = [(sx + ax * arm, sy - tall), (sx + ax * (arm + 1), sy - tall)]
+            else:                                # a lantern: glass with a little cap
+                head = [(sx, sy - tall), (sx, sy - tall - 1)]
+                px.append((sx, sy - tall - 2))
+            for col, qs in ((metal, px), ((226, 224, 208), head)):
+                for q in qs:
+                    if depth.get_at(q)[0] <= lim:
+                        s.set_at(q, col)
+                        depth.set_at(q, d)
+            out.append([*head[0], *head[1], sx + ax * arm, sy, style, lim])
+            return True
+
+        for rc, pts in sorted(self.road_lines, key=lambda r: -r[0]):
+            off = ROAD_W[rc] + 0.09
+            step = {1: 1.5, 2: 1.4, 3: 1.6}[rc]
+            carry, side = step / 2, 1
+            for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+                L = math.hypot(x1 - x0, y1 - y0)
+                if L < 1e-6:
+                    continue
+                ux, uy = (x1 - x0) / L, (y1 - y0) / L
+                t = carry
+                while t < L:
+                    cx, cy = x0 + ux * t, y0 + uy * t
+                    z = self.over.z((round(x0, 2), round(y0, 2)), (round(x1, 2), round(y1, 2)), t / L)
+                    t += step
+                    if busy[min(n - 1, max(0, int(cy))), min(n - 1, max(0, int(cx)))] < 0.06 and not any(
+                            math.hypot(qx - cx, qy - cy) < 1.3 for dx in (-1, 0, 1) for dy in (-1, 0, 1)
+                            for qx, qy in crossings.get((int(cx) + dx, int(cy) + dy), ())):
+                        continue                        # an unlit country road
+                    for sd in (side, -side):            # the other kerb if this one won't do
+                        gx, gy = cx - uy * off * sd, cy + ux * off * sd
+                        # (the arm reaches towards the road, as seen on screen)
+                        if not self.over.hides(gx, gy, z) and \
+                                post(gx, gy, z, 1 if (ux + uy) * sd > 0 else -1, rc - 1):
+                            break
+                    side = -side
+                carry = t - L
+        for y in range(n):
+            for x in range(n):
+                if self.t[y][x] in (PARK, PLAZA) and (x * 3 + y * 5) % 8 == 0 and busy[y, x] > 0.1:
+                    post(x + 0.5, y + 0.5, 0, 1, 3)
+                elif self.t[y][x] == PARKING and x % 3 == 1 and y % 3 == 1:
+                    post(x + 0.5, y + 0.5, 0, 1, 2)
 
     def list_life(self, s, depth, bare, sunners, sand):
         """Note the parking spaces and beach spots that are in plain view, with what
@@ -2693,6 +2822,8 @@ class CityRenderer:
                 elif t in BUILDING:
                     b = info[comp[y][x]]
                     extra = 50 if b["kind"] in ("church", "mosque") else 26
+                    mark = LANDMARK if b["kind"] in ("church", "mosque", "temple") or b["roofmode"] == "dome" \
+                        else STADIUM if b["kind"] == "stadium" else 0
                     if b["roofmode"] in ("gable", "hip", "dome") and (x, y) == b["last"]:
                         # the roof spans the whole building: stamp its bounding box
                         bx0, by0, bx1, by1 = b["bbox"]
@@ -2701,10 +2832,10 @@ class CityRenderer:
                         top = int(self.p(bx0, by0)[1] - b["px"]) - 70
                         bottom = int(self.p(bx1 + 1, by1 + 1)[1]) + 4
                         self.stamp(s, depth, left, top, right - left, bottom - top, x + y + 1,
-                                   lambda tmp: self.building(tmp, x, y, comp, info))
+                                   lambda tmp: self.building(tmp, x, y, comp, info), mark)
                     else:
                         self.stamp_tile(s, depth, x, y, b["px"] + extra,
-                                        lambda tmp: self.building(tmp, x, y, comp, info))
+                                        lambda tmp: self.building(tmp, x, y, comp, info), mark=mark)
                 elif t == PARK:
                     for _ in range(rng.choice((0, 1, 1, 2))):
                         sx, sy = self.p(x + rng.uniform(0.2, 0.8), y + rng.uniform(0.2, 0.8))
@@ -2719,6 +2850,7 @@ class CityRenderer:
                     self.tree(s, sx, sy, 0.8, tile=(x, y))
                 for o in per_tile.get((x, y), ()):
                     self.draw_object(s, depth, o, x, y)
+        self.street_lamps(s, depth)
         self.list_life(s, depth, bare, sunners, sand)
         return s, depth
 
@@ -2799,8 +2931,10 @@ class City:
         import numpy as np
         # (tobytes + frombuffer is ~50x faster than surfarray.array_red/array3d here)
         W, H = depth.get_size()
-        self.depth = np.frombuffer(pygame.image.tobytes(depth, "RGB"), np.uint8) \
-            .reshape(H, W, 3)[:, :, 0].T                    # indexed [x, y]
+        both = np.frombuffer(pygame.image.tobytes(depth, "RGB"), np.uint8).reshape(H, W, 3)
+        self.depth = both[:, :, 0].T.copy()                 # indexed [x, y]
+        self._marks = both[:, :, 1].T.copy()                # LANDMARK / STADIUM, until the lights are done
+        del both
         try:
             with open(cache.replace(".png", "-vents.json")) as f:
                 vents = json.load(f)
@@ -2824,6 +2958,10 @@ class City:
             if 0 <= sx < self.depth.shape[0] and 0 <= sy < self.depth.shape[1] and self.depth[sx, sy] <= lim:
                 self.vents.append((sx, sy, (sx * 7 + sy * 13) % 100 / 100.0))
         self._lights = None
+        self.windows_lit = ()
+        self.tvs = []
+        self.beacons = [(sx, sy, (sx * 7 + sy * 3) % 10 / 10) for sx, sy, lim in self.life.get("beacons", ())
+                        if 0 <= sx < W and 0 <= sy < H and self.depth[sx, sy] <= lim]
         rgb = np.frombuffer(pygame.image.tobytes(self.surface, "RGB"), np.uint8) \
             .reshape(H, W, 3).transpose(1, 0, 2)            # [x, y, c]
         r, g, b = (rgb[..., i].astype(np.int16) for i in range(3))
@@ -3081,85 +3219,201 @@ class City:
             return True
         return any(seg_dist(gx, gy, a, b) < w for a, b, w in self.cover_segs[c])
 
+    # light on towers: lobby, then the colours round the top
+    CROWNS = ((255, 214, 150), (255, 244, 220), (255, 190, 90), (110, 190, 255), (235, 120, 200), (130, 235, 170))
+    # street light by kind of lamp: reach in px, colour (side street, street, main road, lantern)
+    LAMP_LIGHT = ((13, (255, 186, 104)), (17, (255, 192, 112)), (21, (244, 226, 196)), (11, (255, 206, 132)))
+
     @property
     def lights(self):
-        """Emissive layer for night: lit windows + street-lamp pools, black elsewhere.
-        Added on top of the darkened view.  Built on first use."""
+        """What to add to the darkened view at night: the ground and walls in the
+        light of street lamps and floodlights, lit windows, shop fronts, neon, and
+        all of that mirrored in the water.  Built on first use, for the hour it is."""
         if self._lights is None:
             import numpy as np
+            h, _ = self.clock()
+            evening = curve(h, ((0, .5), (2, .28), (4.5, .28), (7, .85), (9, 1), (17, 1), (22, 1), (23.9, .5)))
             rgb = pygame.surfarray.pixels3d(self.surface)
             # one packed colour key, then cheap exact matches for the marker colours
             key = (rgb[..., 0].astype(np.uint32) << 16) | (rgb[..., 1].astype(np.uint32) << 8) | rgb[..., 2]
-            lit = key == (250 << 16 | 230 << 8 | 150)
-            arr = np.zeros(lit.shape + (3,), dtype=np.int16)
+
+            signs = np.array([c[0] << 16 | c[1] << 8 | c[2] for c in (*NEON, SHOP_GLASS)], dtype=np.uint32)
+            cand = np.nonzero((key >= signs.min()) & (key <= signs.max()) & ((key & 255) != 150))
+            ck = key[cand]
+
+            def where(c):
+                sel = ck == (c[0] << 16 | c[1] << 8 | c[2])
+                return cand[0][sel], cand[1][sel]
+
+            W, H = key.shape
+            depth = self.depth
+            # 1: light falling on things, as a fraction (of 255) of their daytime colour
+            shine = np.zeros((W, H, 3), dtype=np.uint8)
+            lamps = np.array(self.life.get("lamps") or np.zeros((0, 8)), dtype=np.int32).reshape(-1, 8)
+            for band, (inner, outer, k) in enumerate(((0.8, 1.0, 0.17), (0.58, 0.8, 0.36), (0.33, 0.58, 0.6),
+                                                      (0.0, 0.33, 0.85))):      # dimmest first
+                for style, (reach, col) in enumerate(self.LAMP_LIGHT):
+                    L_ = lamps[lamps[:, 6] == style]
+                    if not len(L_):
+                        continue
+                    c = np.array([v * k for v in col], dtype=np.uint8)
+                    for dx in range(-reach, reach + 1):
+                        for dy in range(-reach // 2, reach // 2 + 1):
+                            d = math.hypot(dx, dy * 2) / reach
+                            if not (inner <= d < outer or d == inner == 0):
+                                continue
+                            px, py = L_[:, 4] + dx, L_[:, 5] + dy
+                            ok = (px >= 0) & (px < W) & (py >= 0) & (py < H)
+                            px, py = px[ok], py[ok]
+                            vis = depth[px, py] <= L_[ok, 7]
+                            shine[px[vis], py[vis]] = c
+            # floodlit churches, domes; stadiums and some sports grounds in the evening
+            if self._marks is not None:
+                if h >= 17 or h < 1.5:
+                    shine[self._marks == LANDMARK] = (214, 170, 112)
+                if 17 <= h < 23:
+                    shine[self._marks == STADIUM] = (200, 206, 216)
+            if 16 <= h < 22.5:
+                self.floodlit(shine)
+            # shop windows spill onto the pavement
+            sx, sy = where(SHOP_GLASS)
+            if h >= 23.5 or h < 6:                      # most have closed
+                on = (sx // 24 * 7 + sy // 24 * 5) % 4 == 0
+                sx, sy = sx[on], sy[on]
+            for dy in range(6, 0, -1):
+                py = np.minimum(sy + dy, H - 1)
+                free = depth[sx, py] <= depth[sx, sy]
+                shine[sx[free], py[free]] = np.maximum(shine[sx[free], py[free]],
+                                                       np.array((230, 190, 120)) * (7 - dy) // 8)
+            strips = []
+            for x0, y0, x1, y1, up, lim, kind in self.life.get("strips", ()):
+                m = abs(x1 - x0) + 1
+                px = np.linspace(x0, x1, m).astype(np.int32)
+                py = np.linspace(y0, y1, m).astype(np.int32) - up
+                ok = (px >= 0) & (px < W) & (py >= 20) & (py < H - 20)
+                px, py = px[ok], py[ok]
+                if not len(px) or (kind == 0 and h >= 1 and h < 6):
+                    continue
+                c = np.array(self.CROWNS[kind])
+                # (down the wall from the top; up the wall and over the pavement from a lobby)
+                for dy in (range(-7, 6) if kind == 0 else range(0, 14)):
+                    k = 1 - abs(dy) / (8 if kind == 0 else 14)
+                    qy = py + dy
+                    free = depth[px, qy] == lim if dy <= 0 or kind else depth[px, qy] <= lim
+                    shine[px[free], qy[free]] = np.maximum(shine[px[free], qy[free]], c * k)
+                if kind:
+                    free = depth[px, py] == lim
+                    strips.append((px[free], py[free], c))
+            arr = np.zeros((W, H, 3), dtype=np.uint8)
+            for i in range(3):
+                arr[..., i] = rgb[..., i].astype(np.uint16) * shine[..., i] >> 8
+            del shine
             if self.season == "snow":
                 # snow stays bright at night (reflected city light): bluish-white ground
                 r, g, b = (rgb[..., i].astype(np.int16) for i in range(3))
                 snow = (r > 200) & (b >= r + 4) & (g >= r)
-                arr[snow] = (26, 32, 46)
+                arr[snow] = np.maximum(arr[snow], (26, 32, 46))
                 del r, g, b, snow
-            del rgb
-            arr[lit] = (255, 214, 120)
-            W, H = lit.shape
-            nk = np.array([c[0] << 16 | c[1] << 8 | c[2] for c in NEON], dtype=np.uint32)
-            cand = np.nonzero((key >= nk.min()) & (key <= nk.max()))
-            ck = key[cand]
-            del key
-            for col_k, glow in zip(nk, NEON_GLOW):
-                sel = ck == col_k
-                if not sel.any():
+            # 2: things that shine themselves
+            glow = np.zeros((W, H, 3), dtype=np.uint8)
+            glow[sx, sy] = (236, 196, 120)
+            for px, py, c in strips:
+                glow[px, py] = c * 0.8
+            lit = key == (250 << 16 | 230 << 8 | 150)
+            top = lit.copy()
+            top[:, 1:] &= ~lit[:, :-1]
+            wx, wy = np.nonzero(top)                    # (a window is two pixels tall)
+            del lit, top
+            dice = (wx * 7919 + wy * 104729) % 1000
+            hue = (wx * 31 + wy * 17) % 20
+            cols = np.array([(255, 208, 112)] * 11 + [(255, 188, 92)] * 5 + [(226, 232, 226)] * 4, dtype=np.uint8)
+            on = dice < evening * 1000
+            wx, wy, hue, dice = wx[on], np.minimum(wy[on], H - 2), hue[on], dice[on]
+            tv = dice % 45 == 0
+            self.tvs = np.stack((wx[tv], wy[tv]), 1).tolist()
+            wx, wy, hue = wx[~tv], wy[~tv], hue[~tv]
+            glow[wx, wy] = glow[wx, wy + 1] = cols[hue]
+            self.windows_lit = np.stack((wx, wy), 1).tolist()
+            # homes: someone is in at about two out of three
+            hk = HOUSE_WINDOW[0] << 16 | HOUSE_WINDOW[1] << 8 | HOUSE_WINDOW[2]
+            for x, y in self.life.get("homes", ()):
+                if not (0 <= x < W - 1 and 0 <= y < H - 1) or (x * 13 + y * 29) % 100 >= 68 * evening:
                     continue
-                px, py = cand[0][sel], cand[1][sel]
-                halo = np.array([int(c * 0.35) for c in glow], dtype=np.int16)
+                pane = key[x:x + 2, y:y + 2] == hk
+                if (x + y) % 11 == 0 and pane.all():
+                    self.tvs.append([x, y])
+                else:
+                    glow[x:x + 2, y:y + 2][pane] = (255, 198, 104)
+            for c, shining in zip(NEON, NEON_GLOW):
+                px, py = where(c)
+                halo = np.array([int(v * 0.35) for v in shining], dtype=np.uint16)
                 for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-                    hx, hy = px + dx, py + dy
-                    ok = (hx >= 0) & (hx < W) & (hy >= 0) & (hy < H)
-                    np.add.at(arr, (hx[ok], hy[ok]), halo)
-                arr[px, py] = glow
-            depth = self.depth
-            W, H = lit.shape
-            pool = ((0, 0, 150, 120, 70), (1, 0, 80, 62, 34), (-1, 0, 80, 62, 34),
-                    (0, 1, 70, 54, 30), (0, -1, 70, 54, 30), (2, 0, 34, 26, 14), (-2, 0, 34, 26, 14),
-                    (1, 1, 34, 26, 14), (-1, 1, 34, 26, 14), (1, -1, 34, 26, 14), (-1, -1, 34, 26, 14),
-                    (3, 0, 16, 12, 6), (-3, 0, 16, 12, 6), (0, 2, 16, 12, 6))
-            n = self.n
-            lamps = []
-            for rc, pts in self.data.get("roads", ()):
-                off = ROAD_W[rc] + 0.07
-                carry = 0.0
-                side = 1
-                for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
-                    L = math.hypot(x1 - x0, y1 - y0)
-                    if L < 1e-6:
-                        continue
-                    ux, uy = (x1 - x0) / L, (y1 - y0) / L
-                    t = carry
-                    while t < L:
-                        gx = x0 + ux * t - uy * off * side
-                        gy = y0 + uy * t + ux * off * side
-                        lz = self.over.z((round(x0, 2), round(y0, 2)), (round(x1, 2), round(y1, 2)), t / L)
-                        side = -side
-                        t += 1.4
-                        if self.over.hides(gx, gy, lz):
-                            continue
-                        if not (0 <= gx < n and 0 <= gy < n):
-                            continue
-                        sx, sy = self.proj(gx, gy, lz)
-                        lamps.append((int(sx), int(sy), int(gx) + int(gy) + 1))
-                    carry = t - L
-            # all lamp pools at once (a per-pixel Python loop took ~1 s)
-            if lamps:
-                L_ = np.array(lamps, dtype=np.int32)
-                d8 = depth.astype(np.int32) if depth.dtype != np.int32 else depth
-                for dx, dy, r, g, b in pool:
-                    px, py = L_[:, 0] + dx, L_[:, 1] + dy
-                    ok = (px >= 0) & (px < W) & (py >= 0) & (py < H)
-                    px, py, lim = px[ok], py[ok], L_[ok, 2]
-                    vis = d8[px, py] <= lim
-                    np.add.at(arr, (px[vis], py[vis]), np.array((r, g, b), dtype=np.int16))
-            np.clip(arr, 0, 255, out=arr)
-            self._lights = pygame.surfarray.make_surface(arr.astype(np.uint8))
+                    hx, hy = np.clip(px + dx, 0, W - 1), np.clip(py + dy, 0, H - 1)
+                    glow[hx, hy] = np.minimum(255, glow[hx, hy] + halo)
+                glow[px, py] = shining
+            del key, rgb
+            for x0, y0, x1, y1, gx, gy, style, lim in lamps.tolist():
+                for x, y in ((x0, y0), (x1, y1)):
+                    if depth[x, y] <= lim:
+                        glow[x, y] = (255, 244, 214) if style == 2 else (255, 226, 160)
+                        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                            q = (x + dx, y + dy)
+                            if depth[q] <= lim and not glow[q].any():
+                                glow[q] = (84, 62, 34)
+            # 3: the shining things again, upside down in the water, drawn out and rippled
+            wet = (self.watermask & (depth == 0)).T.copy()           # (row by row: much faster)
+            rows = glow.transpose(1, 0, 2).copy()
+            run = np.zeros((W, 3), dtype=np.float32)
+            some, shiny = wet.any(1), rows.reshape(H, -1).any(1)
+            for y in range(H if some.any() else 0):
+                if not some[y]:
+                    run *= 0.955
+                    if shiny[y]:
+                        np.maximum(run, rows[y], out=run)
+                    continue
+                w = wet[y]
+                run = np.where(w[:, None], run * 0.97, np.maximum(run * 0.955, rows[y]))
+                if y % 3 != 1:
+                    arr[w, y] = np.maximum(arr[w, y], (run[w] * (0.72 if y % 3 else 0.5)).astype(np.uint8))
+                if y % 6 == 0:                          # spreading a little on the way
+                    side = np.maximum(np.roll(run, 1, 0), np.roll(run, -1, 0)) * 0.55
+                    run = np.where(w[:, None], np.maximum(run, side), run)
+            del rows, wet
+            np.maximum(arr, glow, out=arr)
+            self._lights = pygame.surfarray.make_surface(arr)
+            if pygame.display.get_surface() is not None:
+                self._lights = self._lights.convert()
+            self._marks = None
         return self._lights
+
+    def floodlit(self, shine):
+        """Evening games: light up some of the sports grounds."""
+        n = self.n
+        left = {(x, y) for y in range(n) for x in range(n) if self.tiles[y][x] == PITCH}
+        busy = built_up(self.data) if left else None
+        while left:
+            todo = [min(left)]
+            left.discard(todo[0])
+            first, ground = todo[0], []
+            while todo:
+                x, y = todo.pop()
+                ground.append((x, y))
+                for dx, dy in DIRS:
+                    q = (x + dx, y + dy)
+                    if q in left:
+                        left.discard(q)
+                        todo.append(q)
+            if busy[first[1], first[0]] < 0.04 or (first[0] * 7 + first[1] * 3) % 5 > 2 or len(ground) > 80:
+                continue
+            for x, y in ground:
+                sx, sy = (int(v) for v in self.proj(x, y))
+                for r in range(TH):                      # the tile's diamond, row by row
+                    half = 2 * (r + 1 if r < HH else TH - r)
+                    if not 0 <= sy + r < shine.shape[1]:
+                        continue
+                    row = slice(max(0, sx - half), sx + half)
+                    free = self.depth[row, sy + r] <= x + y + 1
+                    shine[row, sy + r][free] = (206, 214, 214)
 
     BOATING_MIN = 250        # tiles (10 ha): smaller ponds and lakes get no boats
 
@@ -3251,6 +3505,8 @@ def on_battery():
 # neon signs are painted in these exact colours; at night the lights layer finds
 # them and makes them glow (so whatever stands in front hides the glow too)
 NEON = ((237, 73, 151), (73, 207, 231), (241, 203, 61), (121, 233, 107), (181, 97, 241))
+HOUSE_WINDOW = (57, 67, 85)
+SHOP_GLASS = (240, 220, 160)
 NEON_GLOW = ((255, 90, 185), (90, 235, 255), (255, 225, 95), (150, 255, 130), (210, 130, 255))
 
 
@@ -4031,6 +4287,10 @@ BOAT_SHAPE = {
     "gondola": (0.55, 0.08, 1, (24, 24, 28), (60, 40, 40)),
     "tour": (1.0, 0.2, 2, (40, 60, 90), (90, 100, 110)),
 }
+# lit windows at night: (tiles along the hull, px up)
+BOAT_LIGHTS = {"ferry": [(u / 10, 5) for u in range(-7, 7, 2)] + [(-0.2, 9), (0.1, 9)],
+               "yacht": ((-0.3, 4), (-0.15, 4), (0.0, 4)), "tug": ((0.0, 5), (0.15, 5)),
+               "barge": ((-1.5, 8), (-1.6, 8), (1.7, 3)), "tour": ((-0.35, 3), (-0.15, 3), (0.05, 3), (0.25, 3))}
 BOAT_SPEED = {"sail": 0.25, "speed": 0.9, "yacht": 0.4, "barge": 0.18, "tug": 0.35}
 
 
@@ -4308,6 +4568,80 @@ class Flock:
                     view.set_at((px, py), col)
 
 
+class Plane:
+    """An airliner high over the city at night: only its lights are easy to see."""
+
+    def __init__(self, saver, rng):
+        a = rng.uniform(0, 2 * math.pi)
+        self.ux, self.uy = math.cos(a), math.sin(a) * 0.6
+        L = math.hypot(self.ux, self.uy)
+        self.ux, self.uy = self.ux / L, self.uy / L
+        reach = math.hypot(saver.vw, saver.vh) / 2 + 30
+        side = rng.uniform(-0.3, 0.3) * saver.vh
+        self.x = saver.cam[0] + saver.vw / 2 - self.ux * reach - self.uy * side
+        self.y = saver.cam[1] + saver.vh / 2 - self.uy * reach + self.ux * side
+        self.left = 2 * reach
+
+    def update(self, dt):
+        d = 46 * dt
+        self.x, self.y, self.left = self.x + self.ux * d, self.y + self.uy * d, self.left - d
+
+    def draw(self, view, now, ix, iy):
+        x, y, ux, uy = self.x - ix, self.y - iy, self.ux, self.uy
+
+        def at(along, across):
+            return (int(x + ux * along - uy * across), int(y + uy * along + ux * across))
+
+        body = (52, 58, 84)
+        pygame.draw.line(view, body, at(7, 0), at(-7, 0), 2)
+        for s in (-1, 1):
+            pygame.draw.line(view, body, at(1, 0), at(-3, 8 * s), 2)
+            pygame.draw.line(view, body, at(-6, 0), at(-8, 3 * s))
+        for k in (4, 2, 0, -2, -4):
+            view.fill((214, 190, 130), (*at(k, 0), 1, 1))           # cabin windows
+        view.fill((255, 50, 40), (*at(-3, -8), 2, 2))               # port red, starboard green
+        view.fill((60, 255, 110), (*at(-3, 8), 2, 2))
+        view.fill((255, 250, 226), (*at(8, 0), 2, 1))
+        if now % 1.3 < 0.09 or 0.2 < now % 1.3 < 0.29:              # strobe
+            for s in (-8, 8):
+                q = at(-4, s)
+                view.fill((255, 255, 255), (q[0] - 1, q[1], 4, 1))
+                view.fill((255, 255, 255), (q[0], q[1] - 1, 1, 3))
+
+
+def soft_spot(r, col, steps=4):
+    """A flattened pool of light in a few even bands, to add to the picture."""
+    spr = pygame.Surface((2 * r + 1, r + 1))
+    for k in range(steps):
+        f = 1 - k / steps
+        pygame.draw.ellipse(spr, shade(col, (k + 1) / steps),
+                            (r - int(r * f), (r - int(r * f)) // 2, 2 * int(r * f) + 1, int(r * f) + 1))
+    return spr
+
+
+BEAMS = {}
+
+
+def headlight_beam(ux, uy):
+    """Light thrown on the road ahead, for a car heading (ux, uy) on screen.
+    Returns (sprite to add, offset of the car in it)."""
+    k = int(round(math.atan2(uy, ux) / (2 * math.pi) * 48)) % 48
+    if k not in BEAMS:
+        a = k * 2 * math.pi / 48
+        dx, dy = math.cos(a), math.sin(a)
+        R = 17
+        spr = pygame.Surface((2 * R + 1, 2 * R + 1))
+        for x in range(2 * R + 1):
+            for y in range(2 * R + 1):
+                along = (x - R) * dx + (y - R) * dy
+                across = abs(-(x - R) * dy + (y - R) * dx)
+                if 2 <= along <= 15 and across <= 0.6 + along * 0.2:
+                    f = (0.9, 0.62, 0.4, 0.2)[min(3, int((along - 2) / 3.4))]
+                    spr.set_at((x, y), (int(150 * f), int(136 * f), int(96 * f)))
+        BEAMS[k] = (spr, R)
+    return BEAMS[k]
+
+
 # ------------------------------------------------------------- the saver ---
 def draw_panel(screen, font, lines, scale):
     pad = 6 * scale
@@ -4388,7 +4722,10 @@ class Saver:
         self.clouds = [Cloud(rng, W, H) for _ in range(16)]
         self.flocks = [] if self.calm else [Flock(self, rng) for _ in range(3)]
         self.people_setup()
-        _ = self.city.lights      # build the night layer now, not as a hitch on the first dark frame
+        self.night_setup()
+        elev = self.sun_override if self.sun_override is not None else sun_elevation(c.data["lat"], c.data["lon"])
+        if elev < 4:
+            _ = self.city.lights      # build the night layer now, not as a hitch on the first dark frame
         c.park_cars()
         c.set_beach(None if self.weather_override else recent_weather(c.name))
         self.cows = [Cow(c, tiles, i, k, rng) for i, (tiles, size) in enumerate(herd_sizes(c.herds, c.season))
@@ -4555,8 +4892,155 @@ class Saver:
             m.update(dt)
         self.update_sky_show(dt)
         self.update_people(dt)
+        self.update_night(dt)
         for cow in self.cows:
             cow.update(dt, self)
+
+    def night_setup(self):
+        """Fireflies, and the timers for planes, flashing blue lights and windows."""
+        c, rng = self.city, self.rng
+        self.plane, self.next_plane = None, rng.uniform(8, 40)
+        self.siren, self.next_siren = None, rng.uniform(10, 40)
+        self.windows_off = []
+        self.fireflies = []                  # (sx, sy, phase, depth limit): warm-weather nights
+        month_warm = c.season == "summer" or (c.season == "spring" and self.warm_now())
+        if month_warm and not self.calm:
+            for y in range(c.n):
+                for x in range(c.n):
+                    t = c.tiles[y][x]
+                    if t in (PARK, FOREST, GRASS, FARM) and \
+                            (x // 5 * 7 + y // 5 * 11) % 4 == 0 and rng.random() < 0.3:     # in patches
+                        sx, sy = c.proj(x + rng.random(), y + rng.random())
+                        self.fireflies.append((sx, sy - rng.uniform(1, 8), rng.random() * 50, x + y + 1))
+
+    def warm_now(self):
+        import datetime as _dt
+        cl = self.city.data.get("climate")
+        return bool(cl) and cl["t"][_dt.date.today().month - 1] >= 18
+
+    def update_night(self, dt):
+        if getattr(self, "night", 0) < 0.4:
+            return
+        rng, c = self.rng, self.city
+        # people switch lights off and on again
+        lit = c.windows_lit
+        if lit and rng.random() < dt * 2.5:
+            surf = c.lights
+            if len(self.windows_off) > 60 or (self.windows_off and rng.random() < 0.45):
+                (x, y), col = self.windows_off.pop(rng.randrange(len(self.windows_off)))
+                surf.fill(col, (x, y, 1, 2))
+            else:
+                for _ in range(60):
+                    x, y = lit[rng.randrange(len(lit))]
+                    if self.visible(x, y, 0):
+                        col = surf.get_at((x, y))[:3]
+                        if max(col) > 150:
+                            self.windows_off.append(((x, y), col))
+                            surf.fill((0, 0, 0), (x, y, 1, 2))
+                        break
+        if self.calm:
+            return
+        if self.plane:
+            self.plane.update(dt)
+            if self.plane.left <= 0:
+                self.plane, self.next_plane = None, rng.uniform(35, 100)
+        elif self.weather in (None, "cloudy"):
+            self.next_plane -= dt
+            if self.next_plane <= 0:
+                self.plane = Plane(self, rng)
+        # now and then an ambulance or police car hurries through
+        if self.siren:
+            car = self.siren[0]
+            self.siren[1] -= dt
+            if self.siren[1] <= 0 or not car.near:
+                car.speed /= 1.7
+                car.color = self.siren[2]
+                self.siren, self.next_siren = None, rng.uniform(45, 110)
+        else:
+            self.next_siren -= dt
+            if self.next_siren <= 0:
+                near = [car for car in self.cars if isinstance(car, GraphMover) and car.near and
+                        self.visible(*car.rough_pos(), -20)]
+                if len(near) < 12:                        # (too quiet a place)
+                    self.next_siren = 20
+                else:
+                    def in_view(car):
+                        (sx, sy), _ = car.pos()
+                        return not car.hidden and c.depth[int(sx), int(sy)] <= car.depth_limit()
+                    car = rng.choice([car for car in near if in_view(car)] or near)
+                    self.siren = [car, 45.0, car.color]
+                    car.speed *= 1.7
+                    car.color = (244, 246, 250)
+
+    def draw_night(self, view, now, ix, iy, lamps):
+        """The lights that move or change, on top of the still ones."""
+        c = self.city
+        depth = c.depth
+        W_, H_ = depth.shape
+        add = pygame.BLEND_RGB_ADD
+
+        def clear(x, y, lim):
+            x, y = int(x), int(y)
+            return 0 <= x < W_ and 0 <= y < H_ and depth[x, y] <= lim
+
+        head, tail = (255, 250, 214), (230, 30, 26)
+        for sx, sy, dx, dy, lim in lamps:
+            ux, uy = dx - dy, (dx + dy) / 2
+            l = math.hypot(ux, uy) or 1
+            ux, uy = ux / l, uy / l
+            if clear(sx, sy, lim) and clear(sx + ux * 7, sy + uy * 7, lim) and \
+                    clear(sx + ux * 14, sy + uy * 14, lim):
+                spr, r = headlight_beam(ux, uy)
+                view.blit(spr, (int(sx) - ix - r, int(sy) - iy - r), special_flags=add)
+            self.put(view, int(sx + ux * 2.4), int(sy + uy * 2.4), head, lim)
+            self.put(view, int(sx - ux * 2.4), int(sy - uy * 2.4), tail, lim)
+        if self.siren and self.siren[0].near and not self.siren[0].hidden:
+            car = self.siren[0]
+            (sx, sy), _ = car.pos()
+            if clear(sx, sy - 1, car.depth_limit()):
+                f = now * 2.6 % 1.0
+                if f % 0.25 < 0.15:                        # two flashes a side
+                    col = (40, 90, 255) if f < 0.5 else (255, 40, 50)
+                    spots = self.__dict__.setdefault("_spots", {})
+                    if col not in spots:
+                        spots[col] = soft_spot(20, shade(col, 0.5))
+                    view.blit(spots[col], (int(sx) - ix - 20, int(sy) - iy - 10), special_flags=add)
+                    view.fill(mix(col, (255, 255, 255), 0.4), (int(sx) - ix - 1, int(sy) - iy - 3, 2, 1))
+        for sx, sy, ph in c.beacons:                       # red lights on tall things
+            if (now * 0.55 + ph) % 1.0 < 0.5 and self.visible(sx, sy, 2):
+                x, y = sx - ix, sy - iy
+                view.fill((150, 24, 22), (x - 1, y, 3, 1))
+                view.fill((150, 24, 22), (x, y - 1, 1, 3))
+                view.fill((255, 84, 70), (x, y, 1, 1))
+        for x, y in c.tvs:                                 # somebody's watching television
+            if self.visible(x, y, 0):
+                f = 0.62 + 0.38 * math.sin(int(now * 5 + x) * 12.9898 + y)
+                view.fill((int(80 * f), int(140 * f), int(235 * f)), (x - ix, y - iy, 1, 2))
+        for sx, sy in c.life.get("lighthouses", ()):
+            if self.visible(sx, sy, 170):
+                a = now * 0.7
+                x, y = sx - ix, sy - iy
+                beam = pygame.Surface((320, 160))
+                for w, k in ((0.10, 22), (0.05, 30)):
+                    pygame.draw.polygon(beam, (k, k, int(k * 0.8)), [(160, 80)] + [
+                        (160 + 155 * math.cos(a + q), 80 + 77 * math.sin(a + q)) for q in (-w, w)])
+                view.blit(beam, (x - 160, y - 80), special_flags=add)
+                view.fill((255, 246, 200), (x - 2, y - 1, 4, 2))
+        if self.weather in (None, "cloudy"):
+            for sx, sy, ph, lim in self.fireflies:
+                if not self.visible(sx, sy, 0):
+                    continue
+                blink = math.sin(now * 1.1 + ph * 7)
+                if blink < 0.1:
+                    continue
+                x = int(sx + 5 * math.sin(now * 0.23 + ph) + 2 * math.sin(now * 0.7 + ph * 3))
+                y = int(sy + 3 * math.sin(now * 0.31 + ph * 2))
+                if clear(x, y, lim):
+                    k = (blink - 0.1) / 0.9
+                    self.put(view, x, y, mix((70, 90, 40), (226, 255, 120), k), lim)
+                    if k > 0.75:
+                        for ox, oy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                            self.put(view, x + ox, y + oy, (72, 98, 40), lim)
 
     def update_sky_show(self, dt):
         now = time.monotonic()
@@ -5079,6 +5563,7 @@ class Saver:
             self.draw_boat(view, b, gx, gy, hx, hy, lim)
 
         # trains
+        carriages = []
         for tr in self.trains:
             trail = tr.trail
             lim = tr.depth_limit()
@@ -5098,6 +5583,8 @@ class Saver:
                     col = shade(tr.color, 0.8) if k == 0 and j < 2 else tr.color
                     self.put(view, qx, qy - 2, col, lim)
                     self.put(view, qx, qy - 1, col, lim)
+                    if j % 2:
+                        carriages.append((qx, qy - 1, lim))
                     self.put(view, qx, qy, (50, 50, 56), lim)
 
         # cars
@@ -5179,15 +5666,10 @@ class Saver:
                 glow.blit(self.solid(glow.get_size(), (k, k, k)), (0, 0), special_flags=pygame.BLEND_RGB_MULT)
             view.blit(glow, (0, 0), special_flags=pygame.BLEND_RGB_ADD)
         if night > 0.3:
-            head, tail = (255, 250, 214), (230, 30, 26)
-            beam = (150, 140, 96)
-            for sx, sy, dx, dy, lim in lamps:
-                ux, uy = dx - dy, (dx + dy) / 2
-                l = math.hypot(ux, uy) or 1
-                ux, uy = ux / l, uy / l
-                self.put(view, int(sx + ux * 2.4), int(sy + uy * 2.4), head, lim)
-                self.put(view, int(sx + ux * 4.2), int(sy + uy * 4.2), beam, lim)
-                self.put(view, int(sx - ux * 2.4), int(sy - uy * 2.4), tail, lim)
+            self.draw_night(view, now, ix, iy, lamps)
+            head = (255, 250, 214)
+            for x, y, lim in carriages:     # lit train windows
+                self.put(view, x, y, (255, 222, 140), lim)
             for tr in self.trains:          # train headlight
                 seg = tr.trail[-3:]
                 if len(tr.trail) > 3 and not any(q is None or q[2] for q in seg):
@@ -5196,14 +5678,27 @@ class Saver:
                     l = math.hypot(ux, uy) or 1
                     self.put(view, int(ax + ux / l * 2), int(ay + uy / l * 2) - 1, head, tr.depth_limit())
             for b in self.boats:            # mast / cabin light
-                gx, gy = b.gpos()[:2]
-                if self.city.is_water(int(gx), int(gy)):
-                    sx, sy = p(gx, gy, WATER_Z)
-                    self.put(view, int(sx), int(sy) - 3, (255, 236, 170), int(gx) + int(gy))
+                gx, gy, hx, hy = b.gpos()
+                if not self.city.is_water(int(gx), int(gy)) or (b.route and b.docked()):
+                    continue
+                sx, sy = p(gx, gy, WATER_Z)
+                if not self.visible(sx, sy):
+                    continue
+                lim = int(gx) + int(gy)
+                self.put(view, int(sx), int(sy) - 3, (255, 236, 170), lim)
+                l = math.hypot(hx, hy) or 1
+                for u, z in BOAT_LIGHTS.get(b.kind, ()):        # cabin windows, and their shimmer below
+                    qx, qy = (int(v) for v in p(gx + hx / l * u, gy + hy / l * u, WATER_Z))
+                    self.put(view, qx, qy - z + 2, (255, 220, 136), lim)
+                    for k in range(5, 12, 2):
+                        wob = int(math.sin(now * 2.2 + k + qx * 0.7) * 1.4)
+                        self.put_water(view, qx + wob, qy + k, shade((190, 156, 92), 1.1 - k / 14), lim)
 
         if self.sun_up and self.weather in (None, "cloudy"):   # birds fly by day, under the clouds
             for fl in self.flocks:
                 fl.draw(view, now, tint)
+        if self.plane and night > 0.4:
+            self.plane.draw(view, now, ix, iy)
         if getattr(self, "visitor", None):
             self.visitor.draw(view, now, tint, night)
         if getattr(self, "fw", None) and self.fw.shells:
