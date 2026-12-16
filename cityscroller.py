@@ -41,7 +41,7 @@ import pygame  # noqa: E402
 
 DATA_DIR = os.path.expanduser("~/.local/share/city-scroller/cities")
 CACHE_DIR = os.path.expanduser("~/.cache/city-scroller")
-RENDER_VERSION = 39
+RENDER_VERSION = 40
 
 TW, TH = 32, 16          # tile diamond size in base pixels
 HW, HH = TW // 2, TH // 2
@@ -2705,12 +2705,24 @@ class CityRenderer:
                             break
                     side = -side
                 carry = t - L
+        # lanterns where people walk: on plazas, and in parks beside a plaza, a pond or
+        # a building.  Scattered, never in rows; open lawns and woods stay dark
+        spots = []
         for y in range(n):
             for x in range(n):
-                if self.t[y][x] in (PARK, PLAZA) and (x * 3 + y * 5) % 8 == 0 and busy[y, x] > 0.1:
-                    post(x + 0.5, y + 0.5, 0, 1, 3)
-                elif self.t[y][x] == PARKING and x % 3 == 1 and y % 3 == 1:
+                t = self.t[y][x]
+                if t == PARKING and x % 3 == 1 and y % 3 == 1:
                     post(x + 0.5, y + 0.5, 0, 1, 2)
+                elif t in (PARK, PLAZA) and busy[y, x] > 0.1 and (t == PLAZA or any(
+                        self.tile(x + dx, y + dy) in (PLAZA, WATER, POOL, RES, COM, CIVIC) for dx, dy in DIRS)):
+                    spots.append((x, y))
+        rng = random.Random(self.name + "lanterns")
+        rng.shuffle(spots)
+        used = set()
+        for x, y in spots:
+            if not any((x + dx, y + dy) in used for dx in range(-3, 4) for dy in range(-3, 4)):
+                if post(x + rng.uniform(0.25, 0.75), y + rng.uniform(0.25, 0.75), 0, 1, 3):
+                    used.add((x, y))
 
     def list_life(self, s, depth, bare, sunners, sand):
         """Note the parking spaces and beach spots that are in plain view, with what
@@ -3284,9 +3296,9 @@ class City:
             # floodlit churches, domes; stadiums and some sports grounds in the evening
             if self._marks is not None:
                 if h >= 17 or h < 1.5:
-                    shine[self._marks == LANDMARK] = (214, 170, 112)
+                    self.uplight(shine, LANDMARK, (255, 188, 108))
                 if 17 <= h < 23:
-                    shine[self._marks == STADIUM] = (200, 206, 216)
+                    self.uplight(shine, STADIUM, (196, 210, 235))
             if 16 <= h < 22.5:
                 self.floodlit(shine)
             # shop windows spill onto the pavement
@@ -3374,24 +3386,22 @@ class City:
                             q = (x + dx, y + dy)
                             if depth[q] <= lim and not glow[q].any():
                                 glow[q] = (84, 62, 34)
-            # 3: the shining things again, upside down in the water, drawn out and rippled
+            # 3: the shining things again in the water: short streaks from the waterline down
             wet = (self.watermask & (depth == 0)).T.copy()           # (row by row: much faster)
             rows = glow.transpose(1, 0, 2).copy()
             run = np.zeros((W, 3), dtype=np.float32)
             some, shiny = wet.any(1), rows.reshape(H, -1).any(1)
             for y in range(H if some.any() else 0):
+                w = wet[y]
                 if not some[y]:
                     run *= 0.955
-                    if shiny[y]:
-                        np.maximum(run, rows[y], out=run)
-                    continue
-                w = wet[y]
-                run = np.where(w[:, None], run * 0.97, np.maximum(run * 0.955, rows[y]))
-                if y % 3 != 1:
-                    arr[w, y] = np.maximum(arr[w, y], (run[w] * (0.72 if y % 3 else 0.5)).astype(np.uint8))
-                if y % 6 == 0:                          # spreading a little on the way
-                    side = np.maximum(np.roll(run, 1, 0), np.roll(run, -1, 0)) * 0.55
-                    run = np.where(w[:, None], np.maximum(run, side), run)
+                else:
+                    run *= np.where(w, 0.9, 0.955)[:, None]
+                if shiny[y]:
+                    dry = ~w
+                    run[dry] = np.maximum(run[dry], rows[y][dry])
+                if some[y] and y % 3 != 1:
+                    arr[w, y] = np.maximum(arr[w, y], (run[w] * (0.75 if y % 3 else 0.5)).astype(np.uint8))
             del rows, wet
             np.maximum(arr, glow, out=arr)
             self._lights = pygame.surfarray.make_surface(arr)
@@ -3399,6 +3409,28 @@ class City:
                 self._lights = self._lights.convert()
             self._marks = None
         return self._lights
+
+    def uplight(self, shine, mark, col):
+        """Lamps at the foot of the walls: bright at the bottom, fading upwards in
+        a few steps, with the roof and spire left just readable."""
+        import numpy as np
+        marks, depth = self._marks == mark, self.depth
+        cols = np.nonzero(marks.any(1))[0]
+        if not len(cols):
+            return
+        marks, depth = marks[cols], depth[cols]
+        fall = np.array([[int(c * max(0.16, round(0.8 * math.exp(-k / 11) * 8) / 8)) for c in col]
+                         for k in range(80)], dtype=np.uint8)
+        up = np.zeros(len(cols), dtype=np.int32)         # px above the foot of the wall
+        below = np.zeros(len(cols), dtype=bool)
+        for y in range(marks.shape[1] - 2, -1, -1):
+            m = marks[:, y]
+            if m.any():
+                # (where something nearer hides the foot, we only see the dimmer part)
+                start = np.where(depth[:, y + 1] > depth[:, y], 14, 0)
+                up = np.where(m, np.where(below, up + 1, start), 0)
+                shine[cols[m], y] = fall[np.minimum(up[m], 79)]
+            below = m
 
     def floodlit(self, shine):
         """Evening games: light up some of the sports grounds."""
@@ -3427,7 +3459,7 @@ class City:
                         continue
                     row = slice(max(0, sx - half), sx + half)
                     free = self.depth[row, sy + r] <= x + y + 1
-                    shine[row, sy + r][free] = (206, 214, 214)
+                    shine[row, sy + r][free] = (138, 146, 150)
 
     BOATING_MIN = 250        # tiles (10 ha): smaller ponds and lakes get no boats
 
@@ -4651,7 +4683,7 @@ def headlight_beam(ux, uy):
                 across = abs(-(x - R) * dy + (y - R) * dx)
                 if 2 <= along <= 15 and across <= 0.6 + along * 0.2:
                     f = (0.9, 0.62, 0.4, 0.2)[min(3, int((along - 2) / 3.4))]
-                    spr.set_at((x, y), (int(150 * f), int(136 * f), int(96 * f)))
+                    spr.set_at((x, y), (int(62 * f), int(57 * f), int(42 * f)))
         BEAMS[k] = (spr, R)
     return BEAMS[k]
 
@@ -5010,7 +5042,7 @@ class Saver:
                 del px
             view.blit(spr, (x0 - ix, y0 - iy), special_flags=add)
 
-        head, tail = (255, 250, 214), (230, 30, 26)
+        head, tail = (196, 188, 150), (176, 30, 26)
         for sx, sy, dx, dy, lim, car in lamps:
             a = math.atan2((dx + dy) / 2, dx - dy)
             was = getattr(car, "beam", None)
@@ -5022,8 +5054,9 @@ class Saver:
             ux, uy = math.cos(a), math.sin(a)
             spr, r = headlight_beam(ux, uy)
             shed(spr, int(sx) - r, int(sy) - r, lim)
-            self.put(view, int(sx + ux * 2.4), int(sy + uy * 2.4), head, lim)
-            self.put(view, int(sx - ux * 2.4), int(sy - uy * 2.4), tail, lim)
+            ox, oy = round(ux * 2.4), round(uy * 2.4)
+            self.put(view, sx + ox, sy + oy, head, lim)
+            self.put(view, sx - ox, sy - oy, tail, lim)
         if self.siren and self.siren[0].near and not self.siren[0].hidden:
             car = self.siren[0]
             (sx, sy), _ = car.pos()
@@ -5629,6 +5662,15 @@ class Saver:
             if getattr(c, "hidden", False) or not self.visible(sx, sy, 4):
                 continue
             lim = c.depth_limit()
+            # whole pixels along the line of travel: sideways and up-down steps
+            # together, and the lights always in the same place on the car
+            ux, uy = dx - dy, (dx + dy) / 2
+            if abs(ux) > abs(uy):
+                x = round(sx)
+                sx, sy = x, round(sy + (x - sx) * uy / ux)
+            else:
+                y = round(sy)
+                sx, sy = round(sx + (y - sy) * ux / uy), y
             lamps.append((sx, sy, dx, dy, lim, c))
             sdx, sdy = dx - dy, (dx + dy) / 2
             w = 3 if abs(sdx) > abs(sdy) * 1.2 else 2
