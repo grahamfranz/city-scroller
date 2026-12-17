@@ -6054,23 +6054,23 @@ def main():
         pygame.display.set_mode((1, 1), pygame.HIDDEN)
         City(args[args.index("--render") + 1])
         return
+    for a in args:
+        if a.startswith("--sun="):
+            Saver.sun_override = float(a[6:])
+        if a.startswith("--season="):
+            Saver.season_override = a[9:]
+        if a.startswith("--hour="):
+            Saver.hour_override = float(a[7:])
+        if a.startswith("--weather="):
+            Saver.weather_override = a[10:]
+        if a.startswith("--visitor="):
+            Saver.visitor_override = a[10:]
     if "--snapshot" in args:
         i = args.index("--snapshot")
         out = args[i + 1]
         which = args[i + 2] if len(args) > i + 2 and not args[i + 2].startswith("--") else None
         pygame.init()
         screen = pygame.display.set_mode((1920, 1080), pygame.HIDDEN)
-        for a in args:
-            if a.startswith("--sun="):
-                Saver.sun_override = float(a[6:])
-            if a.startswith("--season="):
-                Saver.season_override = a[9:]
-            if a.startswith("--hour="):
-                Saver.hour_override = float(a[7:])
-            if a.startswith("--weather="):
-                Saver.weather_override = a[10:]
-            if a.startswith("--visitor="):
-                Saver.visitor_override = a[10:]
         sv = Saver(screen, 2, 1e9, 14)
         if which:
             key = which.lower().replace(" ", "_")
