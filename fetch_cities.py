@@ -344,6 +344,122 @@ def rice_country(climate, lat, lon):
         sum(climate["p"]) >= 900 and max(climate["t"]) >= 22
 
 
+def field_rect(outline, fill=0.8):
+    """Where a sports ground's markings go, as [cx, cy, length, width, angle] in
+    tiles: its outline's smallest surrounding rectangle when the outline is near
+    enough a rectangle, otherwise the biggest straight rectangle that fits inside
+    it (a pitch marked out in an odd-shaped yard).  None for scraps."""
+    pts = sorted(set(outline))
+    if len(pts) < 3:
+        return None
+
+    def half(seq):
+        h = []
+        for p in seq:
+            while len(h) >= 2 and (h[-1][0] - h[-2][0]) * (p[1] - h[-2][1]) - \
+                    (h[-1][1] - h[-2][1]) * (p[0] - h[-2][0]) <= 0:
+                h.pop()
+            h.append(p)
+        return h[:-1]
+    hull = half(pts) + half(pts[::-1])
+    if len(hull) < 3:
+        return None
+    own = abs(sum(x0 * y1 - x1 * y0 for (x0, y0), (x1, y1) in zip(outline, outline[1:]))) / 2
+    tries = []
+    for i in range(len(hull)):
+        (x0, y0), (x1, y1) = hull[i], hull[(i + 1) % len(hull)]
+        a = math.atan2(y1 - y0, x1 - x0)
+        c, s = math.cos(a), math.sin(a)
+        us = [x * c + y * s for x, y in hull]
+        vs = [-x * s + y * c for x, y in hull]
+        tries.append(((max(us) - min(us)) * (max(vs) - min(vs)), a, min(us), max(us), min(vs), max(vs)))
+    area, a, u0, u1, v0, v1 = min(tries)
+    if area <= 0:
+        return None
+    if own < fill * area:
+        if fill < 0.8:            # ball fields keep their fan's rectangle or nothing
+            return None
+        best = None
+        seen = set()
+        for _area, a, u0, u1, v0, v1 in sorted(tries)[:8]:
+            if round(a % (math.pi / 2), 2) in seen:
+                continue
+            seen.add(round(a % (math.pi / 2), 2))
+            r = inside_rect(outline, a, u0, u1, v0, v1)
+            if r and (best is None or r[0] > best[0]):
+                best = (r[0], a) + r[1:]
+        if not best or best[0] < 0.45 * own:   # a triangle's best is half
+            return None
+        _ar, a, u0, u1, v0, v1 = best
+    L, W = u1 - u0, v1 - v0
+    if min(L, W) < 0.25:
+        return None
+    cu, cv = (u0 + u1) / 2, (v0 + v1) / 2
+    c, s = math.cos(a), math.sin(a)
+    cx, cy = cu * c - cv * s, cu * s + cv * c
+    if L < W:
+        L, W, a = W, L, a + math.pi / 2
+    a = (a + math.pi / 2) % math.pi - math.pi / 2
+    return [round(float(v), k) for v, k in ((cx, 3), (cy, 3), (L, 3), (W, 3), (a, 4))]
+
+
+def inside_rect(outline, a, u0, u1, v0, v1, step=0.08):
+    """The biggest rectangle, turned to angle a, inside an outline: (area, u0, u1, v0, v1)."""
+    c, s = math.cos(a), math.sin(a)
+    ring = [(x * c + y * s, -x * s + y * c) for x, y in outline]
+    nu, nv = max(1, int((u1 - u0) / step)), max(1, int((v1 - v0) / step))
+    us = u0 + (np.arange(nu) + 0.5) * (u1 - u0) / nu
+    vs = v0 + (np.arange(nv) + 0.5) * (v1 - v0) / nv
+    U, V = np.meshgrid(us, vs)
+    inside = np.zeros(U.shape, bool)
+    for (ax, ay), (bx, by) in zip(ring, ring[1:]):
+        if ay == by:
+            continue
+        cross = ((ay > V) != (by > V)) & (U < ax + (V - ay) * (bx - ax) / (by - ay))
+        inside ^= cross
+    du, dv = (u1 - u0) / nu, (v1 - v0) / nv
+    heights = np.zeros(nu, int)
+    best = None
+    for row in range(nv):
+        heights = np.where(inside[row], heights + 1, 0)
+        stack = []
+        for col in range(nu + 1):
+            hgt = heights[col] if col < nu else 0
+            start = col
+            while stack and stack[-1][1] >= hgt:
+                start, sh = stack.pop()
+                ar = sh * (col - start)
+                if best is None or ar > best[0]:
+                    best = (ar, start, col, row - sh + 1, row + 1)
+            stack.append((start, hgt))
+    if not best or best[0] == 0:
+        return None
+    ar, c0, c1, r0, r1 = best
+    return (ar * du * dv, u0 + c0 * du, u0 + c1 * du, v0 + r0 * dv, v0 + r1 * dv)
+
+
+def home_plate(rect, outline):
+    """Which corner of a ball field's rectangle home plate is at (0-3, or -1): the
+    outfield's curve leaves the corner across from it empty."""
+    cx, cy, L, W, a = rect
+    c, s = math.cos(a), math.sin(a)
+    gaps = []
+    for su, sv in ((-1, -1), (1, -1), (1, 1), (-1, 1)):
+        px = cx + su * L / 2 * c - sv * W / 2 * s
+        py = cy + su * L / 2 * s + sv * W / 2 * c
+        best = 1e9
+        for (x0, y0), (x1, y1) in zip(outline, outline[1:]):
+            dx, dy = x1 - x0, y1 - y0
+            k = max(0.0, min(1.0, ((px - x0) * dx + (py - y0) * dy) / (dx * dx + dy * dy or 1)))
+            best = min(best, math.hypot(px - x0 - k * dx, py - y0 - k * dy))
+        gaps.append(best)
+    far = max(range(4), key=gaps.__getitem__)
+    rest = sorted(gaps)[:3]
+    if gaps[far] < 0.2 * W or rest[-1] > 0.5 * gaps[far]:
+        return -1
+    return (far + 2) % 4
+
+
 def bake(osm, bbox, lat, climate=None):
     s, w, n, e = bbox
     size = GRID * SS
@@ -473,6 +589,20 @@ def bake(osm, bbox, lat, climate=None):
                 areas.append((ac[0], ac[1], rings, holes, ac[2]))
     for _, val, rings, holes, aux in sorted(areas, key=lambda a: a[0]):
         fill(rings, val, holes, aux)
+
+    # sports grounds: each one's real rectangle, so the markings can follow it
+    fields = []
+    for tags, rings, holes, _g in ways:
+        lei = tags.get("leisure")
+        if lei not in ("pitch", "track") or "building" in tags or len(rings) != 1 or not closed(rings[0]):
+            continue
+        kind = tags.get("sport", "").split(";")[0]
+        sport = 5 if lei == "track" else 6 if kind == "equestrian" else \
+            SPORT.get(kind, 1 if kind in ("", "multi;soccer") else 0)
+        outline = [(x / SS, y / SS) for x, y in rings[0]]
+        r = field_rect(outline, 0.6 if sport == 4 else 0.8)
+        if r and 0 <= r[0] < GRID and 0 <= r[1] < GRID:
+            fields.append(r + [sport, home_plate(r, outline) if sport == 4 else -1])
 
     for tags, rings, _h, _g in ways:
         ww = tags.get("waterway")
@@ -968,7 +1098,7 @@ def bake(osm, bbox, lat, climate=None):
             "roads": road_lines, "road_meta": road_meta, "rails": rail_lines,
             "road_layer": road_layer, "rail_layer": rail_layer,
             "climate": dict(climate, dry=dry) if climate else None,
-            "portals": portals, "covered": sorted(covered), "buffers": buffers,
+            "portals": portals, "covered": sorted(covered), "buffers": buffers, "fields": fields,
             "water_hr": base64.b64encode(water_hr.tobytes()).decode(), "water_ss": SS}
 
 

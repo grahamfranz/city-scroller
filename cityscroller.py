@@ -42,7 +42,7 @@ import pygame  # noqa: E402
 
 DATA_DIR = os.path.expanduser("~/.local/share/city-scroller/cities")
 CACHE_DIR = os.path.expanduser("~/.cache/city-scroller")
-RENDER_VERSION = 46
+RENDER_VERSION = 47
 
 TW, TH = 32, 16          # tile diamond size in base pixels
 HW, HH = TW // 2, TH // 2
@@ -591,6 +591,8 @@ class CityRenderer:
         self.p = Proj(self.n)
         self.rng = random.Random(self.name)
         self.data = data
+        self.fields = data.get("fields")      # None: older data, markings follow the tiles
+        self.marked = []                       # fields drawn, for keeping trees off them
         self.season = data.get("_season", "summer")
         cl = data.get("climate") or {}
         self.hot = abs(data.get("lat", 45)) < 31 or bool(cl) and min(cl["t"]) >= 15
@@ -1778,6 +1780,9 @@ class CityRenderer:
 
     def pitch_tile(self, s, x, y):
         a = self.auxv(x, y)
+        if self.fields is not None:   # just the ground: field_marks draws the rest
+            self.diamond(s, x, y, 0, {2: (64, 132, 104), 3: (176, 112, 74)}.get(a, (88, 160, 66)))
+            return
         p = self.p
         same = lambda d: self.tile(x + d[0], y + d[1]) == PITCH and self.auxv(x + d[0], y + d[1]) == a
         white = (236, 236, 230)
@@ -1809,8 +1814,213 @@ class CityRenderer:
                 vv0, vv1 = (v0 - k if v0 else v0 + k), (v1 - k if v1 else v1 + k)
                 self.line(s, white, (x + uu0, y + vv0), (x + uu1, y + vv1))
 
+    def on_field(self, gx, gy):
+        for cx, cy, c, sn, hl, hw in self.marked:
+            dx, dy = gx - cx, gy - cy
+            if abs(dx * c + dy * sn) < hl and abs(-dx * sn + dy * c) < hw:
+                return True
+        return False
+
+    def field_marks(self, s):
+        """Every sports ground drawn from its real rectangle (centre, length, width,
+        angle): stripes, lines, courts, tracks.  Each is painted on a scrap picture
+        and kept only where the ground is sports ground, so nothing spills onto the
+        streets or buildings round it."""
+        p = self.p
+        white = (236, 236, 230)
+        order = sorted(self.fields, key=lambda f: f[5] != 5)      # tracks under their infields
+        self.marked = []
+        centres = [(f[0], f[1]) for f in self.fields if f[5] != 5]
+        for cx, cy, L, W, ang, sport, home in order:
+            if self.tile(int(cx), int(cy)) != PITCH:
+                continue
+            c, sn = math.cos(ang), math.sin(ang)
+            self.marked.append((cx, cy, c, sn, L / 2 + 0.12, W / 2 + 0.12))
+
+            def g(u, v):
+                return cx + u * c - v * sn, cy + u * sn + v * c
+            corners = [g(su * L / 2, sv * W / 2) for su, sv in ((-1, -1), (1, -1), (1, 1), (-1, 1))]
+            xs = [q[0] for q in corners]
+            ys = [q[1] for q in corners]
+            tx0, tx1 = max(0, int(min(xs))), min(self.n - 1, int(max(xs)))
+            ty0, ty1 = max(0, int(min(ys))), min(self.n - 1, int(max(ys)))
+            scr = [p(x, y) for x, y in ((tx0, ty0), (tx1 + 1, ty0), (tx0, ty1 + 1), (tx1 + 1, ty1 + 1))]
+            left = int(min(q[0] for q in scr)) - 1
+            top = int(min(q[1] for q in scr)) - 1
+            w = int(max(q[0] for q in scr)) - left + 2
+            h = int(max(q[1] for q in scr)) - top + 2
+            art = pygame.Surface((w, h), pygame.SRCALPHA)
+            mask = pygame.Surface((w, h), pygame.SRCALPHA)
+            for ty in range(ty0, ty1 + 1):
+                for tx in range(tx0, tx1 + 1):
+                    if self.t[ty][tx] in (PITCH, PARK, GRASS):    # a field may run onto lawn
+                        pygame.draw.polygon(mask, (255, 255, 255, 255),
+                                            [(q[0] - left, q[1] - top) for q in
+                                             (p(tx, ty), p(tx + 1, ty), p(tx + 1, ty + 1), p(tx, ty + 1))])
+
+            def at(u, v):
+                q = p(*g(u, v))
+                return (q[0] - left, q[1] - top)
+
+            def box(u0, v0, u1, v1, col, fill=True):
+                pts = [at(u0, v0), at(u1, v0), at(u1, v1), at(u0, v1)]
+                if fill:
+                    pygame.draw.polygon(art, col, pts)
+                else:
+                    pygame.draw.lines(art, col, True, pts)
+
+            def line(u0, v0, u1, v1, col=white):
+                pygame.draw.line(art, col, at(u0, v0), at(u1, v1))
+
+            def ring(u, v, r, col=white, fill=False, k=20):
+                pts = [at(u + r * math.cos(i * 2 * math.pi / k), v + r * math.sin(i * 2 * math.pi / k))
+                       for i in range(k)]
+                if fill:
+                    pygame.draw.polygon(art, col, pts)
+                else:
+                    pygame.draw.lines(art, col, True, pts)
+
+            def oval(l, wd, col, fill=True):
+                """A running-track shape: straights l - wd long, round ends."""
+                r, half = wd / 2, max(0.0, (l - wd) / 2)
+                pts = [at(half + r * math.sin(i * math.pi / 12), -r * math.cos(i * math.pi / 12))
+                       for i in range(13)]
+                pts += [at(-half - r * math.sin(i * math.pi / 12), r * math.cos(i * math.pi / 12))
+                        for i in range(13)]
+                if fill:
+                    pygame.draw.polygon(art, col, pts)
+                else:
+                    pygame.draw.lines(art, col, True, pts)
+
+            def grass(l, wd):
+                strips = max(2, round(l / 0.45))
+                for i in range(strips):
+                    u0 = -l / 2 + l * i / strips
+                    box(u0, -wd / 2, u0 + l / strips, wd / 2,
+                        (98, 172, 74) if i % 2 else (84, 154, 64))
+
+            def football(l, wd):
+                m = min(0.1, 0.05 * wd)
+                hl, hw = l / 2 - m, wd / 2 - m
+                box(-hl, -hw, hl, hw, white, False)
+                if wd < 0.55:
+                    return
+                line(0, -hw, 0, hw)
+                if wd >= 1.0:
+                    ring(0, 0, min(0.46, 0.14 * wd))
+                if l >= 2.5 and wd >= 1.6:
+                    d, bw = min(0.82, 0.16 * l), min(1.0, 0.3 * wd)
+                    box(-hl, -bw, -hl + d, bw, white, False)
+                    box(hl - d, -bw, hl, bw, white, False)
+
+            def courts(cl, cw, surround, court, net):
+                """A block of courts, laid along whichever way fits them best."""
+                fits = []
+                for along in (True, False):
+                    a, b = (L, W) if along else (W, L)
+                    m, k = max(1, round(a / cl)), max(1, round(b / cw))
+                    fits.append((abs(a / cl - m) + abs(b / cw - k), along, m, k))
+                _e, along, m, k = min(fits)
+                box(-L / 2, -W / 2, L / 2, W / 2, surround)
+                for i in range(m):
+                    for j in range(k):
+                        if along:
+                            u0, u1 = -L / 2 + L * i / m, -L / 2 + L * (i + 1) / m
+                            v0, v1 = -W / 2 + W * j / k, -W / 2 + W * (j + 1) / k
+                        else:
+                            v0, v1 = -W / 2 + W * i / m, -W / 2 + W * (i + 1) / m
+                            u0, u1 = -L / 2 + L * j / k, -L / 2 + L * (j + 1) / k
+                        mu, mv = (u0 + u1) / 2, (v0 + v1) / 2
+                        du, dv = (u1 - u0) / 2, (v1 - v0) / 2
+                        long_u = (du >= dv)
+                        fu, fv = (0.68, 0.62) if long_u else (0.62, 0.68)
+                        box(mu - du * fu, mv - dv * fv, mu + du * fu, mv + dv * fv, court)
+                        box(mu - du * fu, mv - dv * fv, mu + du * fu, mv + dv * fv, white, False)
+                        if long_u:
+                            line(mu, mv - dv * fv, mu, mv + dv * fv, net)
+                        else:
+                            line(mu - du * fu, mv, mu + du * fu, mv, net)
+
+            if sport == 1:
+                grass(L, W)
+                football(L, W)
+            elif sport == 0:                          # some other game: just its edge
+                grass(L, W)
+                m = min(0.1, 0.05 * W)
+                box(-L / 2 + m, -W / 2 + m, L / 2 - m, W / 2 - m, white, False)
+            elif sport == 6:                          # riding arena: sand and a rail
+                box(-L / 2, -W / 2, L / 2, W / 2, (196, 176, 136))
+                m = min(0.08, 0.04 * W)
+                box(-L / 2 + m, -W / 2 + m, L / 2 - m, W / 2 - m, (236, 226, 206), False)
+            elif sport == 4:
+                grass(L, W)
+                side = min(L, W)
+                b = min(1.37, 0.32 * side)
+                dirt = (190, 140, 90)
+                if home >= 0:
+                    su, sv = ((-1, -1), (1, -1), (1, 1), (-1, 1))[home]
+                    hu, hv = su * L / 2, sv * W / 2
+
+                    def hp(du, dv):     # du, dv: distance in from home along each foul line
+                        return hu - su * du, hv - sv * dv
+                    pts = [at(*hp(0, 0))] + [at(*hp(1.45 * b * math.cos(t), 1.45 * b * math.sin(t)))
+                                             for t in [i * math.pi / 24 for i in range(13)]]
+                    pygame.draw.polygon(art, dirt, pts)
+                    inner = [at(*hp(0.12, 0.12)), at(*hp(b - 0.1, 0.12)), at(*hp(b - 0.1, b - 0.1)),
+                             at(*hp(0.12, b - 0.1))]
+                    pygame.draw.polygon(art, (98, 172, 74), inner)
+                    pygame.draw.line(art, white, at(*hp(0, 0)), at(*hp(side * 0.95, 0)))
+                    pygame.draw.line(art, white, at(*hp(0, 0)), at(*hp(0, side * 0.95)))
+                    for q in (hp(b, 0), hp(b, b), hp(0, b), hp(0.05, 0.05)):
+                        sx, sy = at(*q)
+                        art.fill(white, (int(sx), int(sy), 2, 1))
+                else:                    # no telling where home is: an infield in the middle,
+                    r = b * 0.62         # squared to the map so it shows as a diamond
+                    ox, oy = cx - math.floor(cx), cy - math.floor(cy)
+
+                    def mp(gx, gy):
+                        q = p(math.floor(cx) + ox + gx, math.floor(cy) + oy + gy)
+                        return (q[0] - left, q[1] - top)
+                    pygame.draw.polygon(art, dirt, [mp(-r, -r), mp(r, -r), mp(r, r), mp(-r, r)])
+                    r2 = r * 0.62
+                    pygame.draw.polygon(art, (98, 172, 74), [mp(-r2, -r2), mp(r2, -r2), mp(r2, r2), mp(-r2, r2)])
+                    mx_, my_ = mp(0, 0)
+                    art.fill(dirt, (int(mx_) - 1, int(my_), 3, 1))
+                    for q in (mp(-r * 0.8, -r * 0.8), mp(r * 0.8, -r * 0.8), mp(r * 0.8, r * 0.8),
+                              mp(-r * 0.8, r * 0.8)):
+                        art.fill(white, (int(q[0]), int(q[1]), 2, 1))
+            elif sport == 2:
+                clay = (int(cx * 7 + cy * 3) % 3 == 0)
+                courts(1.8, 0.9, (64, 132, 104) if not clay else (176, 92, 62),
+                       (88, 150, 112) if not clay else (196, 108, 72), (40, 40, 40))
+            elif sport == 3:
+                courts(1.6, 0.9, (176, 112, 74), (60, 100, 150), white)
+            elif sport == 5:
+                red, lane = (176, 82, 60), (214, 150, 130)
+                if W < 1.5:                          # a straight sprint track
+                    box(-L / 2, -W / 2, L / 2, W / 2, red)
+                    for f in (0.25, 0.5, 0.75):
+                        line(-L / 2, -W / 2 + W * f, L / 2, -W / 2 + W * f, lane)
+                else:
+                    tw = min(0.42, 0.11 * W)
+                    oval(L, W, red)
+                    oval(L - tw * 0.66, W - tw * 0.66, lane, False)
+                    oval(L - tw * 1.33, W - tw * 1.33, lane, False)
+                    il, iw = L - 2 * tw, W - 2 * tw
+                    oval(il, iw, (88, 160, 66))
+                    if not any(abs((qx - cx) * c + (qy - cy) * sn) < il / 2 and
+                               abs(-(qx - cx) * sn + (qy - cy) * c) < iw / 2 for qx, qy in centres):
+                        fl, fw = min(il - iw * 0.5, iw * 1.6), iw * 0.8
+                        grass(fl, fw)
+                        football(fl, fw)
+            art.blit(mask, (0, 0), special_flags=pygame.BLEND_RGBA_MULT)
+            s.blit(art, (left, top))
+
     def pitch_overlays(self, s):
         """Centre circles / baseball diamonds, drawn once per pitch area."""
+        if self.fields is not None:
+            self.field_marks(s)
+            return
         seen = set()
         p = self.p
         for y in range(self.n):
@@ -3088,8 +3298,10 @@ class CityRenderer:
                                         lambda tmp: self.building(tmp, x, y, comp, info), mark=mark)
                 elif t == PARK:
                     for _ in range(rng.choice((0, 1, 1, 2))):
-                        sx, sy = self.p(x + rng.uniform(0.2, 0.8), y + rng.uniform(0.2, 0.8))
-                        self.tree(s, sx, sy, tile=(x, y))
+                        gx, gy = x + rng.uniform(0.2, 0.8), y + rng.uniform(0.2, 0.8)
+                        if not self.on_field(gx, gy):
+                            sx, sy = self.p(gx, gy)
+                            self.tree(s, sx, sy, tile=(x, y))
                 elif t == FOREST:
                     for u, v in ((0.25, 0.3), (0.7, 0.3), (0.3, 0.75), (0.75, 0.72), (0.5, 0.5)):
                         if rng.random() < 0.8:
