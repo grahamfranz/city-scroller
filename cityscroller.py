@@ -42,7 +42,7 @@ import pygame  # noqa: E402
 
 DATA_DIR = os.path.expanduser("~/.local/share/city-scroller/cities")
 CACHE_DIR = os.path.expanduser("~/.cache/city-scroller")
-RENDER_VERSION = 44
+RENDER_VERSION = 45
 
 TW, TH = 32, 16          # tile diamond size in base pixels
 HW, HH = TW // 2, TH // 2
@@ -205,6 +205,84 @@ class Overpasses:
     pieces: {(tile x, y): [piece, ...]} short raised stretches, for drawing / hiding"""
 
     def __init__(self, data):
+        self.prof, self.pieces, self.zn = {}, {}, {}
+        self.lift_roads(data)
+        self.rail_bridges(data)
+
+    def rail_bridges(self, data):
+        """Short decks where a railway on a bridge crosses a street on the ground
+        (viaducts over city streets): the track is drawn across the street and cars
+        pass underneath.  spans: [(a, b, track line no.)], span_at: tile -> spans."""
+        n = data["grid"]
+        key = lambda q: (round(q[0], 2), round(q[1], 2))
+        self.spans, self.span_at = [], {}
+        rails, rl = data.get("rails") or [], data.get("rail_layer") or []
+        if not any(rl):
+            return
+        roads, ql = data.get("roads") or [], data.get("road_layer") or [0] * len(data.get("roads") or [])
+        grid = {}
+        for (rc, pts), l in zip(roads, ql):
+            for pc in clip_polyline(pts, n):
+                pc = [key(q) for q in pc]
+                for a, b in zip(pc, pc[1:]):
+                    if (a, b) in self.prof:
+                        continue                 # raised itself
+                    for x in range(int(min(a[0], b[0])), int(max(a[0], b[0])) + 1):
+                        for y in range(int(min(a[1], b[1])), int(max(a[1], b[1])) + 1):
+                            grid.setdefault((x, y), []).append((a, b, rc, l))
+        for i, (pts, l) in enumerate(zip(rails, rl)):
+            if not l:
+                continue
+            for pc in clip_polyline(pts, n):
+                for a, b in zip(pc, pc[1:]):
+                    L = math.hypot(b[0] - a[0], b[1] - a[1])
+                    if L < 1e-6:
+                        continue
+                    u = ((b[0] - a[0]) / L, (b[1] - a[1]) / L)
+                    cuts, seen = [], set()
+                    for x in range(int(min(a[0], b[0])), int(max(a[0], b[0])) + 1):
+                        for y in range(int(min(a[1], b[1])), int(max(a[1], b[1])) + 1):
+                            for c, d, rc, ql_ in grid.get((x, y), ()):
+                                if ql_ >= l or (c, d) in seen:
+                                    continue
+                                seen.add((c, d))
+                                sx, sy = d[0] - c[0], d[1] - c[1]
+                                den = (b[0] - a[0]) * sy - (b[1] - a[1]) * sx
+                                if abs(den) < 1e-9:
+                                    continue
+                                t = ((c[0] - a[0]) * sy - (c[1] - a[1]) * sx) / den
+                                w = ((c[0] - a[0]) * (b[1] - a[1]) - (c[1] - a[1]) * (b[0] - a[0])) / den
+                                if not (0 <= t <= 1 and 0 <= w <= 1):
+                                    continue
+                                sin = abs(u[0] * sy - u[1] * sx) / (math.hypot(sx, sy) or 1)
+                                h = min(1.2, (ROAD_W[rc] + 0.2) / max(0.4, sin))
+                                cuts.append([t * L - h, t * L + h])
+                    cuts.sort()
+                    merged = []
+                    for c0, c1 in cuts:                    # a dual carriageway: one deck
+                        if merged and c0 <= merged[-1][1] + 0.1:
+                            merged[-1][1] = max(merged[-1][1], c1)
+                        else:
+                            merged.append([c0, c1])
+                    for c0, c1 in merged:
+                        q0 = (a[0] + u[0] * c0, a[1] + u[1] * c0)
+                        q1 = (a[0] + u[0] * c1, a[1] + u[1] * c1)
+                        sp = (q0, q1, i)
+                        self.spans.append(sp)
+                        for x in range(int(min(q0[0], q1[0])), int(max(q0[0], q1[0])) + 1):
+                            for y in range(int(min(q0[1], q1[1])), int(max(q0[1], q1[1])) + 1):
+                                self.span_at.setdefault((x, y), []).append(sp)
+
+    SPAN_W = 0.2        # half width of a rail deck (tiles)
+
+    def under_rail(self, gx, gy):
+        """Is a street-level car here hidden under a railway bridge?"""
+        for sp in self.span_at.get((int(gx), int(gy)), ()):
+            if seg_dist(gx, gy, sp[0], sp[1]) < self.SPAN_W + 0.02:
+                return True
+        return False
+
+    def lift_roads(self, data):
         import heapq
         n = data["grid"]
         tiles, aux = data["tiles"], data.get("aux")
@@ -214,7 +292,6 @@ class Overpasses:
         metas = data.get("road_meta") or [[0, 0]] * len(roads)
         rails = data.get("rails") or []
         rlayers = data.get("rail_layer") or [0] * len(rails)
-        self.prof, self.pieces, self.zn = {}, {}, {}
         if not any(layers):
             return
         lines = []                                        # (rc, pts, layer, meta)
@@ -976,6 +1053,27 @@ class CityRenderer:
                             b = (jx + ux * (b0 + 0.12) + nx * o, jy + uy * (b0 + 0.12) + ny * o)
                             pygame.draw.line(s, white, self.p(*a), self.p(*b))
                             o += 0.09
+        self.rail_decks(s)
+
+    def rail_decks(self, s):
+        """Railway bridges over streets: a low deck with the track on it."""
+        p, w, z = self.p, Overpasses.SPAN_W, 3
+        for a, b, _i in self.over.spans:
+            L = math.hypot(b[0] - a[0], b[1] - a[1])
+            ux, uy = (b[0] - a[0]) / L, (b[1] - a[1]) / L
+            nx, ny = -uy, ux
+
+            def at(q, off, h):
+                return p(q[0] + nx * off, q[1] + ny * off, h)
+            sd = 1 if nx + ny > 0 else -1                      # the side turned to the viewer
+            col = (104, 98, 92) if sd * nx > sd * ny else (124, 118, 110)
+            pygame.draw.polygon(s, col, [at(a, sd * w, z), at(b, sd * w, z), at(b, sd * w, 0), at(a, sd * w, 0)])
+            pygame.draw.polygon(s, (112, 104, 96), [at(a, w, z), at(b, w, z), at(b, -w, z), at(a, -w, z)])
+            self.ties(s, [a, b], z)
+            for off in (-0.07, 0.07):
+                pygame.draw.line(s, (190, 190, 196), at(a, off, z), at(b, off, z))
+            for off in (-w, w):
+                pygame.draw.line(s, (150, 144, 136), at(a, off, z + 1), at(b, off, z + 1))
 
     def markings(self, s, rc, pts, oneway, lanes, trim, z=0):
         """Lane markings.  One-way carriageways: white lane dividers only.
@@ -2786,6 +2884,8 @@ class CityRenderer:
                         gx, gy = cx - uy * off * sd, cy + ux * off * sd
                         # (the arm reaches towards the road, as seen on screen)
                         if not self.over.hides(gx, gy, z) and \
+                                not any(seg_dist(gx, gy, sp[0], sp[1]) < 0.45 for dx in (-1, 0, 1) for dy in (-1, 0, 1)
+                                        for sp in self.over.span_at.get((int(gx) + dx, int(gy) + dy), ())) and \
                                 post(gx, gy, z, 1 if (ux + uy) * sd > 0 else -1, rc - 1):
                             break
                     side = -side
@@ -3365,6 +3465,11 @@ class City:
                 old.blit(s, (0, 0), box)
                 self._sand.append((box.topleft, old))
                 painter.beach_thing(s, kind, gx, gy, r)
+
+    def under_building(self, gx, gy):
+        """A street-level car on a lane that runs beneath a building."""
+        c = (int(gx), int(gy))
+        return c in self.covered and 0 <= c[0] < self.n and 0 <= c[1] < self.n and self.tiles[c[1]][c[0]] in BUILDING
 
     def under_cover(self, gx, gy):
         c = (int(gx), int(gy))
@@ -4255,6 +4360,21 @@ def left_hand_traffic(lat, lon):
     return any(a <= lon <= c and b <= lat <= d for a, b, c, d in boxes)
 
 
+def bend(p, q, o, r, u):
+    """Point and heading on the rounded corner p -> q -> o (q the corner, r how far
+    either side it starts), u from 0 (r before q) to 1 (r after)."""
+    lp, lo = math.dist(p, q) or 1e-6, math.dist(q, o) or 1e-6
+    a = (q[0] + (p[0] - q[0]) / lp * r, q[1] + (p[1] - q[1]) / lp * r)
+    c = (q[0] + (o[0] - q[0]) / lo * r, q[1] + (o[1] - q[1]) / lo * r)
+    v = 1 - u
+    x = v * v * a[0] + 2 * v * u * q[0] + u * u * c[0]
+    y = v * v * a[1] + 2 * v * u * q[1] + u * u * c[1]
+    tx = 2 * v * (q[0] - a[0]) + 2 * u * (c[0] - q[0])
+    ty = 2 * v * (q[1] - a[1]) + 2 * u * (c[1] - q[1])
+    tl = math.hypot(tx, ty) or 1e-6
+    return x, y, tx / tl, ty / tl
+
+
 class GraphMover:
     """Follows the real street (or rail) network: node -> node along OSM lines."""
 
@@ -4312,6 +4432,17 @@ class GraphMover:
             return min(fwd, key=turn)
         return self.rng.choice(fwd)
 
+    _ab, _c, _from = None, None, None
+    CORNER = 0.32        # how far before and after a bend the turn starts (tiles)
+
+    def ahead(self):
+        """The node after b: chosen in advance, so the turn there can start early."""
+        if self._ab != (self.a, self.b):
+            self._ab = (self.a, self.b)
+            tunnel = self.b in self.portal_set and len(self.portals) > 1
+            self._c = None if tunnel else self.choose(self.b, self.a)
+        return self._c
+
     def update(self, dt):
         self.t += dt * self.speed
         L = self.seg_len()
@@ -4323,12 +4454,39 @@ class GraphMover:
                 if q is None:
                     q = self.rng.choice([o for o in self.portals if o != self.b])
                 self.a, self.b = q, self.adj[q][0]
+                self._from = None
                 self.t = 0
                 self.through_tunnel()
             else:
-                nxt = self.choose(self.b, self.a)
+                nxt = self.ahead()
+                self._from = (self.a, self.b)          # (where we came from, the bend)
                 self.a, self.b = self.b, nxt
             L = self.seg_len()
+
+    def rounded(self, L):
+        """Where we are, with bends taken as curves: (gx, gy, dx, dy) on the centre line."""
+        (ax, ay), (bx, by) = self.nodes[self.a], self.nodes[self.b]
+        f = min(1.0, self.t / L)
+        dx, dy = (bx - ax) / L, (by - ay) / L
+        gx, gy = ax + (bx - ax) * f, ay + (by - ay) * f
+        nodes = self.nodes
+        if L - self.t < self.CORNER:                       # coming up to a bend at b
+            c = self.ahead()
+            if c is not None and c != self.a:
+                lc = math.dist(nodes[self.b], nodes[c])
+                r = min(self.CORNER, L / 2, lc / 2)
+                ex, ey = (nodes[c][0] - bx) / (lc or 1e-6), (nodes[c][1] - by) / (lc or 1e-6)
+                if L - self.t < r and dx * ex + dy * ey > -0.6:
+                    return bend(nodes[self.a], nodes[self.b], nodes[c], r, 0.5 - (L - self.t) / (2 * r))
+        elif self.t < self.CORNER and self._from and self._from[1] == self.a and \
+                self._from[0] != self.b:                   # just round a bend at a
+            pv = nodes[self._from[0]]
+            lp = math.dist(pv, nodes[self.a])
+            r = min(self.CORNER, L / 2, lp / 2)
+            ex, ey = (ax - pv[0]) / (lp or 1e-6), (ay - pv[1]) / (lp or 1e-6)
+            if self.t < r and dx * ex + dy * ey > -0.6:
+                return bend(pv, nodes[self.a], nodes[self.b], r, 0.5 + self.t / (2 * r))
+        return gx, gy, dx, dy
 
     def through_tunnel(self):
         pass
@@ -4337,28 +4495,37 @@ class GraphMover:
         (ax, ay), (bx, by) = self.nodes[self.a], self.nodes[self.b]
         L = self.seg_len()
         f = min(1.0, self.t / L)
-        dx, dy = (bx - ax) / L, (by - ay) / L
         lane = self.lane if lane is None else lane
-        gx = ax + (bx - ax) * f - dy * lane
-        gy = ay + (by - ay) * f + dx * lane
+        gx, gy, dx, dy = self.rounded(L)
+        gx, gy = gx - dy * lane, gy + dx * lane
         self.g = (gx, gy)
         z = 0          # (decks over water are at street level; overpasses add height below)
-        # near a tunnel mouth: dip down the ramp, then gone before the mouth itself
+        # near a tunnel mouth: into the shade of the cutting, then gone before the
+        # mouth itself (measured along the way, round a bend too)
         d = 9.0
-        if self.b in self.portal_set:
-            d = L - self.t
-        if self.a in self.portal_set:
-            d = min(d, self.t)
+        if self.portal_set:
+            ps = self.portal_set
+            if self.b in ps:
+                d = L - self.t
+            if self.a in ps:
+                d = min(d, self.t)
+            if d > self.RAMP:
+                for o in self.adj[self.b]:
+                    if o in ps and o != self.a:
+                        d = min(d, L - self.t + math.dist(self.nodes[self.b], self.nodes[o]))
+                for o in self.adj[self.a]:
+                    if o in ps and o != self.b:
+                        d = min(d, self.t + math.dist(self.nodes[self.a], self.nodes[o]))
+        self.shade = 0.0 if d >= self.RAMP else ((self.RAMP - d) / self.RAMP) ** 1.3 * 0.9
         over = self.city.over
         up = over.z((ax, ay), (bx, by), f) if self.net_kind == "road" else 0.0
         z += up
-        self.hidden = d < self.HIDE or (self.net_kind == "rail" and self.city.under_cover(gx, gy)) or \
-            over.hides(gx, gy, up)
-        if d < self.RAMP:
-            z -= 5 * (1 - d / self.RAMP)
+        self.hidden = d < self.HIDE or (self.city.under_cover(gx, gy) if self.net_kind == "rail" else self.city.under_building(gx, gy)) or \
+            over.hides(gx, gy, up) or (self.net_kind == "road" and up <= 0 and over.under_rail(gx, gy))
         return self.city.proj(gx, gy, z), (dx, dy)
 
     hidden = False
+    shade = 0.0      # how far into a tunnel cutting's shadow
     RAMP = 1.3       # length of the darkened ramp at each mouth (tiles)
     HIDE = 0.6
 
@@ -4367,6 +4534,8 @@ class GraphMover:
 
 
 class GraphTrain(GraphMover):
+    CORNER = 0.5
+
     def __init__(self, city, rng):
         super().__init__(city, city.rail_graph, rng, 1.6, 0)
         self.trail = []
@@ -4615,14 +4784,14 @@ class Boat(Facing):
                     return False
         return True
 
-    def blocked(self, nx, ny):
+    def blocked(self, nx, ny, room=1.0):
         """Another boat is close ahead and we would get closer to it."""
         L = BOAT_SHAPE[self.kind][0]
         for o in self.others:
             if o is self:
                 continue
             ox, oy = o.gpos()[:2]
-            r = (L + BOAT_SHAPE[o.kind][0]) * 0.55 + 0.3
+            r = ((L + BOAT_SHAPE[o.kind][0]) * 0.55 + 0.3) * room
             d_new = (nx - ox) ** 2 + (ny - oy) ** 2
             if d_new < r * r and d_new < (self.gx - ox) ** 2 + (self.gy - oy) ** 2:
                 return True
@@ -4653,37 +4822,83 @@ class Boat(Facing):
                         self.t, self.dirn = 0, 1
                         break
         else:
-            nx = self.gx + math.cos(self.heading) * self.speed * dt
-            ny = self.gy + math.sin(self.heading) * self.speed * dt
-            if self.turn_to is not None:          # turning smoothly toward a new course
-                d = (self.turn_to - self.heading + math.pi) % (2 * math.pi) - math.pi
-                step = 1.2 * dt
-                if abs(d) <= step:
-                    self.heading, self.turn_to = self.turn_to, None
-                else:
-                    self.heading += math.copysign(step, d)
-                return
-            ahead_clear = self.fits(nx, ny, self.heading)
-            if ahead_clear and not self.blocked(nx, ny):
+            self.steer(dt)
+
+    def course(self, look):
+        """A new heading with open water for a while ahead: the smallest turn that will do."""
+        sign = self.rng.choice((-1, 1))
+        for d in (0.35, 0.7, 1.05, 1.4, 1.8, 2.2, 2.6, 3.0):
+            for sd in (sign, -sign):
+                h = self.heading + sd * d * self.rng.uniform(0.9, 1.1)
+                if self.fits(self.gx, self.gy, h) and \
+                        self.fits(self.gx + math.cos(h) * look, self.gy + math.sin(h) * look, h):
+                    return h
+        for _ in range(16):                          # boxed in: anything that fits here
+            h = self.heading + self.rng.uniform(0.8, 5.5)
+            if self.fits(self.gx, self.gy, h):
+                return h
+        return None
+
+    def steer(self, dt):
+        """Free boats: look ahead, turn in good time, and keep way on while turning
+        (a turning circle to suit the boat); stop and turn on the spot only when boxed in."""
+        L = BOAT_SHAPE[self.kind][0]
+        look = L * 0.6 + 0.9
+        rate = min(1.0, max(0.25, self.speed / (L * 0.8 + 0.3)))      # rad/s
+        if self.turn_to is not None:
+            d = (self.turn_to - self.heading + math.pi) % (2 * math.pi) - math.pi
+            step = rate * dt
+            h = self.turn_to if abs(d) <= step else self.heading + math.copysign(step, d)
+            self.stuck = getattr(self, "stuck", 0.0)
+            # swing only where the hull stays off the shore (closer to it once it has had to wait)
+            if self.fits(self.gx, self.gy, h, margin=0.3 if self.stuck < 0.5 else 0.05):
+                self.heading = h
+                if h == self.turn_to:
+                    self.turn_to, self.stuck = None, 0.0
+            else:
+                self.stuck += dt
+                if self.stuck > 1.5:                 # no room to swing that way: another course
+                    self.turn_to, self.stuck = self.course(look), 0.0
+            v = self.speed * dt * (0.7 if self.turn_to is not None else 1.0)
+            nx, ny = self.gx + math.cos(self.heading) * v, self.gy + math.sin(self.heading) * v
+            if self.fits(nx, ny, self.heading) and not self.blocked(nx, ny, 0.85):    # (edging round)
                 self.gx, self.gy = nx, ny
-                self.wait = 0
-                return
-            if ahead_clear:                        # another boat in the way: wait a bit
-                self.wait += dt
-                if self.wait < self.patience:
-                    return
+            return
+        nx = self.gx + math.cos(self.heading) * self.speed * dt
+        ny = self.gy + math.sin(self.heading) * self.speed * dt
+        ahead_clear = self.fits(nx, ny, self.heading)
+        if ahead_clear and not self.blocked(nx, ny):
+            self.gx, self.gy = nx, ny
             self.wait = 0
-            self.patience = self.rng.uniform(1.5, 3.5)
-            # pick one new course (where the hull fits) and turn toward it
-            for _ in range(16):
-                h = self.heading + self.rng.uniform(0.8, 5.5)
-                if self.fits(self.gx, self.gy, h):
+            far = self.fits(self.gx + math.cos(self.heading) * look, self.gy + math.sin(self.heading) * look,
+                            self.heading)
+            if not far:                               # shore ahead: start the turn now
+                self.turn_to = self.course(look)
+            elif self.rng.random() < dt * 0.04:       # now and then, a gentle change of course
+                h = self.heading + self.rng.choice((-1, 1)) * self.rng.uniform(0.2, 0.6)
+                if self.fits(self.gx + math.cos(h) * look * 1.5, self.gy + math.sin(h) * look * 1.5, h):
                     self.turn_to = h
-                    break
+            return
+        if ahead_clear:                              # another boat in the way: a moment, then round it
+            self.wait += dt
+            if self.wait < 0.6:
+                return
+        self.wait = 0
+        self.turn_to = self.course(look)
 
     def gpos(self):
         if self.route:
-            a, b = self.route[self.i], self.route[self.i + 1]
+            rt, i = self.route, self.i
+            a, b = rt[i], rt[i + 1]
+            L = math.dist(a, b) or 1e-6
+            d = self.t * L
+            for k, near, u0 in ((i + 1, L - d, 0), (i, d, 1)):         # a bend at either end?
+                if 0 < k < len(rt) - 1:
+                    p, q, o = rt[k - 1], rt[k], rt[k + 1]
+                    rr = min(0.9, math.dist(p, q) / 2, math.dist(q, o) / 2)
+                    if near < rr:
+                        x, y, hx, hy = bend(p, q, o, rr, 0.5 - near / (2 * rr) if u0 == 0 else 0.5 + near / (2 * rr))
+                        return x, y, hx * self.dirn, hy * self.dirn
             return a[0] + (b[0] - a[0]) * self.t, a[1] + (b[1] - a[1]) * self.t, \
                 (b[0] - a[0]) * self.dirn, (b[1] - a[1]) * self.dirn
         return self.gx, self.gy, math.cos(self.heading), math.sin(self.heading)
@@ -4699,10 +4914,23 @@ class CanalBoat(Facing, Mover):
         self.route = None
 
     def gpos(self):
-        (ax, ay), (bx, by) = self.cur, self.nxt
-        dx, dy = bx - ax, by - ay
+        """Through the middle of each square, round the bends in a curve (half a
+        square behind the square-by-square route)."""
+        p, q, o = self.prev, self.cur, self.nxt
+        a = ((p[0] + q[0]) / 2 + 0.5, (p[1] + q[1]) / 2 + 0.5)
+        c = ((q[0] + o[0]) / 2 + 0.5, (q[1] + o[1]) / 2 + 0.5)
+        m = (q[0] + 0.5, q[1] + 0.5)
+        u = self.t
+        v = 1 - u
+        x = v * v * a[0] + 2 * v * u * m[0] + u * u * c[0]
+        y = v * v * a[1] + 2 * v * u * m[1] + u * u * c[1]
+        dx = 2 * v * (m[0] - a[0]) + 2 * u * (c[0] - m[0])
+        dy = 2 * v * (m[1] - a[1]) + 2 * u * (c[1] - m[1])
+        if abs(dx) + abs(dy) < 1e-6:                    # turning back at a dead end
+            dx, dy = o[0] - q[0], o[1] - q[1]
         side = 0.18
-        return (ax + dx * self.t + 0.5 - dy * side, ay + dy * self.t + 0.5 + dx * side, dx, dy)
+        L = math.hypot(dx, dy) or 1
+        return (x - dy / L * side, y + dx / L * side, dx, dy)
 
 
 def make_cloud(rng):
@@ -5890,8 +6118,10 @@ class Saver:
             sdx, sdy = dx - dy, (dx + dy) / 2
             w = 3 if abs(sdx) > abs(sdy) * 1.2 else 2
             bx, by = int(sx) - 1, int(sy) - 1
+            k = getattr(c, "shade", 0)
+            body = mix(c.color, (16, 16, 20), k) if k else c.color
             for py in range(3):
-                col = c.color if py < 2 else (30, 30, 30)
+                col = body if py < 2 else (30, 30, 30)
                 for px in range(w):
                     self.put(view, bx + px, by + py, col, lim)
 

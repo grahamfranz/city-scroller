@@ -556,7 +556,7 @@ def bake(osm, bbox, lat, climate=None):
         return int(b in ("yes", "commercial") and not tags.get("amenity") and not tags.get("office")
                    and not tags.get("tourism") and on_retail_land(rings))
 
-    def add_building(tags, rings, is_part):
+    def add_building(tags, rings, holes, is_part):
         b = tags.get("building")
         z = None
         if not is_part:
@@ -588,19 +588,32 @@ def bake(osm, bbox, lat, climate=None):
             rec["shop"] = shop
         buildings.append(rec)
         idx = len(buildings) - 1
+        if holes:       # courtyards and light wells stay open
+            mask = Image.new("1", (size, size), 0)
+            dm = ImageDraw.Draw(mask)
+            for r in rings:
+                if len(r) > 2:
+                    dm.polygon(r, fill=1)
+            for r in holes:
+                if len(r) > 2:
+                    dm.polygon(r, fill=0)
+            if z:
+                bld.paste(bld_code[z], mask=mask)
+            bid.paste(idx, mask=mask)
+            return
         for r in rings:
             if len(r) > 2:
                 if z:
                     db.polygon(r, fill=bld_code[z])
                 dbi.polygon(r, fill=idx)
 
-    outlines = [(t, r) for t, r, _h, _g in ways if t.get("building") and "building:part" not in t]
-    parts = [(t, r) for t, r, _h, _g in ways if "building:part" in t]
+    outlines = [(t, r, h) for t, r, h, _g in ways if t.get("building") and "building:part" not in t]
+    parts = [(t, r, h) for t, r, h, _g in ways if "building:part" in t]
     # big first so small buildings (and parts) inside larger ones stay visible
-    for tags, rings in sorted(outlines, key=lambda a: -poly_area(a[1])):
-        add_building(tags, rings, False)
-    for tags, rings in sorted(parts, key=lambda a: -poly_area(a[1])):
-        add_building(tags, rings, True)
+    for tags, rings, holes in sorted(outlines, key=lambda a: -poly_area(a[1])):
+        add_building(tags, rings, holes, False)
+    for tags, rings, holes in sorted(parts, key=lambda a: -poly_area(a[1])):
+        add_building(tags, rings, holes, True)
 
     # ---------------------------------------------------------- downsample
     def blocks(img):
@@ -714,11 +727,13 @@ def bake(osm, bbox, lat, climate=None):
             elif k == "rail":
                 buffers.append(rec)
 
+    covered = set()        # tiles where something stands over the tracks (or a lane)
     for tags, rings, _h, geoms in ways:
         hw = tags.get("highway")
         rc = road_class(tags)
         if not rc or underground(tags):
             continue
+        cov = tags.get("covered") == "yes"     # a lane under a building: keep the building
         for g in geoms:
             line_ends("road", g, rc)
         br = tags.get("bridge") not in (None, "no")
@@ -736,6 +751,9 @@ def bake(osm, bbox, lat, climate=None):
                 road_meta.append([oneway, lanes])
                 road_layer.append(bridge_layer(tags))
             for t in line_tiles(pts):
+                if cov and bids[int(t[1]), int(t[0])]:
+                    covered.add((int(t[0]), int(t[1])))
+                    continue
                 old = road_tiles.get(t, (0, False))
                 road_tiles[t] = (max(old[0], rc), old[1] or br)
     for (x, y), (rc, br) in road_tiles.items():
@@ -746,7 +764,6 @@ def bake(osm, bbox, lat, climate=None):
         grid[y, x] = ROAD
         aux[y, x] = rc | (BRIDGE_FLAG if bridge else 0)
         bids[y, x] = 0
-    covered = set()        # tiles where something stands over the tracks
     for tags, rings, _h, geoms in ways:
         if tags.get("railway") not in RAILS or "highway" in tags or rail_under(tags):
             continue
