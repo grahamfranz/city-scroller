@@ -412,6 +412,8 @@ def bake(osm, bbox, lat, climate=None):
         am = tags.get("amenity")
         if tags.get("place") == "island":
             return 0, GRASS, 0
+        if tags.get("man_made") == "bridge" or tags.get("bridge") not in (None, "no"):
+            return None           # a bridge's outline: the water (or street) goes on underneath
         if lei == "swimming_pool" and tags.get("indoor") != "yes" and tags.get("location") != "roof":
             return 6, POOL, 0
         if nat == "water" or lu in ("reservoir", "basin") or tags.get("waterway") in ("riverbank", "dock"):
@@ -785,7 +787,8 @@ def bake(osm, bbox, lat, climate=None):
                 if base in (WATER, POOL) and not br:
                     continue
                 grid[y, x] = RAIL
-                aux[y, x] = BRIDGE_FLAG if (br and base in (WATER, POOL, PIER)) else 0
+                over_water = base in (WATER, POOL, PIER) or (base == RAIL and aux[y, x] & BRIDGE_FLAG)
+                aux[y, x] = BRIDGE_FLAG if (br and over_water) else 0     # (the next track keeps it)
                 bids[y, x] = 0
 
     # pedestrian streets: carve a paved walkway through (like roads, but no cars),

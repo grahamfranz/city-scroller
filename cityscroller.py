@@ -42,7 +42,7 @@ import pygame  # noqa: E402
 
 DATA_DIR = os.path.expanduser("~/.local/share/city-scroller/cities")
 CACHE_DIR = os.path.expanduser("~/.cache/city-scroller")
-RENDER_VERSION = 45
+RENDER_VERSION = 46
 
 TW, TH = 32, 16          # tile diamond size in base pixels
 HW, HH = TW // 2, TH // 2
@@ -4476,17 +4476,57 @@ class GraphMover:
                 lc = math.dist(nodes[self.b], nodes[c])
                 r = min(self.CORNER, L / 2, lc / 2)
                 ex, ey = (nodes[c][0] - bx) / (lc or 1e-6), (nodes[c][1] - by) / (lc or 1e-6)
-                if L - self.t < r and dx * ex + dy * ey > -0.6:
-                    return bend(nodes[self.a], nodes[self.b], nodes[c], r, 0.5 - (L - self.t) / (2 * r))
+                if L - self.t < r and dx * ex + dy * ey > -0.95:
+                    u = 0.5 - (L - self.t) / (2 * r)
+                    return bend(nodes[self.a], nodes[self.b], nodes[c], r, u) + (self.keep(r, dx * ex + dy * ey, u),)
         elif self.t < self.CORNER and self._from and self._from[1] == self.a and \
                 self._from[0] != self.b:                   # just round a bend at a
             pv = nodes[self._from[0]]
             lp = math.dist(pv, nodes[self.a])
             r = min(self.CORNER, L / 2, lp / 2)
             ex, ey = (ax - pv[0]) / (lp or 1e-6), (ay - pv[1]) / (lp or 1e-6)
-            if self.t < r and dx * ex + dy * ey > -0.6:
-                return bend(pv, nodes[self.a], nodes[self.b], r, 0.5 + self.t / (2 * r))
-        return gx, gy, dx, dy
+            if self.t < r and dx * ex + dy * ey > -0.95:
+                u = 0.5 + self.t / (2 * r)
+                return bend(pv, nodes[self.a], nodes[self.b], r, u) + (self.keep(r, dx * ex + dy * ey, u),)
+        return gx, gy, dx, dy, 1.0
+
+    def keep(self, r, cos_turn, u):
+        """Share of the lane offset to keep on a bend: on one tighter than the offset
+        the inside lane would loop back on itself, so close in towards the middle."""
+        if not self.lane:
+            return 1.0
+        h = math.sqrt(max(0.0, (1 - cos_turn) / 2))            # sin of half the turn
+        if h < 1e-3:
+            return 1.0
+        radius = r * (1 - h * h) / h                           # at the middle of the bend
+        k = min(1.0, 0.8 * radius / abs(self.lane))
+        return 1 - (1 - k) * math.sin(math.pi * u)
+
+    def turn_round(self, L):
+        """At a dead end: a little half circle into the other lane, not a flip on the
+        spot.  (gx, gy, dx, dy) with the lane already in, or None."""
+        lane = self.lane
+        if not lane:
+            return None
+        w = min(math.pi * abs(lane) / 2, L / 2)
+        nodes = self.nodes
+        if L - self.t < w and self.ahead() == self.a:            # coming up to the end
+            q, d = nodes[self.b], ((nodes[self.b][0] - nodes[self.a][0]) / L, (nodes[self.b][1] - nodes[self.a][1]) / L)
+            phi = math.pi / 2 * (1 - (L - self.t) / w)
+        elif self.t < w and self._from and self._from == (self.b, self.a):      # just turned
+            q, d = nodes[self.a], ((nodes[self.a][0] - nodes[self.b][0]) / L, (nodes[self.a][1] - nodes[self.b][1]) / L)
+            phi = math.pi / 2 * (1 + self.t / w)
+        else:
+            return None
+        n = (-d[1] * lane, d[0] * lane)                          # to our side of the road
+        ex, ey = q[0] - d[0] * w, q[1] - d[1] * w
+        a = abs(lane)
+        x = ex + n[0] * math.cos(phi) + d[0] * a * math.sin(phi)
+        y = ey + n[1] * math.cos(phi) + d[1] * a * math.sin(phi)
+        hx = -n[0] * math.sin(phi) + d[0] * a * math.cos(phi)
+        hy = -n[1] * math.sin(phi) + d[1] * a * math.cos(phi)
+        hl = math.hypot(hx, hy) or 1e-6
+        return x, y, hx / hl, hy / hl
 
     def through_tunnel(self):
         pass
@@ -4496,8 +4536,12 @@ class GraphMover:
         L = self.seg_len()
         f = min(1.0, self.t / L)
         lane = self.lane if lane is None else lane
-        gx, gy, dx, dy = self.rounded(L)
-        gx, gy = gx - dy * lane, gy + dx * lane
+        tr = self.turn_round(L) if lane == self.lane else None
+        if tr:
+            gx, gy, dx, dy = tr
+        else:
+            gx, gy, dx, dy, k = self.rounded(L)
+            gx, gy = gx - dy * lane * k, gy + dx * lane * k
         self.g = (gx, gy)
         z = 0          # (decks over water are at street level; overpasses add height below)
         # near a tunnel mouth: into the shade of the cutting, then gone before the
