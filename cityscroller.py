@@ -42,7 +42,7 @@ import pygame  # noqa: E402
 
 DATA_DIR = os.path.expanduser("~/.local/share/city-scroller/cities")
 CACHE_DIR = os.path.expanduser("~/.cache/city-scroller")
-RENDER_VERSION = 48
+RENDER_VERSION = 49
 
 TW, TH = 32, 16          # tile diamond size in base pixels
 HW, HH = TW // 2, TH // 2
@@ -593,6 +593,34 @@ class CityRenderer:
         self.data = data
         self.fields = data.get("fields")      # None: older data, markings follow the tiles
         self.marked = []                       # fields drawn, for keeping trees off them
+        # road ends where a car ferry leaves: drawn as slips, not rounded dead ends
+        fends = [tuple(f[k]) for f in data.get("ferries") or () for k in (0, -1)]
+        # ... or where a dead end stops on a deck over open water
+        self.slips = {}
+        key = lambda q: (round(q[0], 2), round(q[1], 2))
+        uses = {}
+        for rc, pts in data.get("roads") or ():
+            for q in pts:
+                uses[key(q)] = uses.get(key(q), 0) + 1
+        n, tiles, aux = self.n, self.t, self.aux
+        for rc, pts in data.get("roads") or ():
+            for k, j in ((0, 1), (-1, -2)):
+                q = pts[k]
+                if len(pts) < 2:
+                    continue
+                slip = any(math.hypot(q[0] - fx, q[1] - fy) < 0.8 for fx, fy in fends)
+                if not slip and uses.get(key(q)) == 1:
+                    x, y = int(q[0]), int(q[1])
+                    dx, dy = q[0] - pts[j][0], q[1] - pts[j][1]
+                    L = math.hypot(dx, dy) or 1
+                    ax, ay = int(q[0] + dx / L * 2), int(q[1] + dy / L * 2)
+                    open_water = sum(tiles[j][i] == WATER for j in range(ay - 2, ay + 3)
+                                     for i in range(ax - 2, ax + 3) if 0 <= i < n and 0 <= j < n)
+                    slip = 0 <= x < n and 0 <= y < n and tiles[y][x] == ROAD and \
+                        aux[y][x] & BRIDGE_FLAG and open_water >= 18 and \
+                        self.tile(int(q[0] + dx / L * 0.7), int(q[1] + dy / L * 0.7)) == WATER   # a harbour, not a canal
+                if slip:
+                    self.slips[key(q)] = (pts[j], rc)
         self.season = data.get("_season", "summer")
         cl = data.get("climate") or {}
         self.hot = abs(data.get("lat", 45)) < 31 or bool(cl) and min(cl["t"]) >= 15
@@ -841,7 +869,34 @@ class CityRenderer:
                                            p(x1 - nx, y1 - ny, z), p(x0 - nx, y0 - ny, z)])
         if caps:
             for (gx, gy) in pts:
-                self.disc(s, gx, gy, w, color, z)
+                if (round(gx, 2), round(gy, 2)) not in self.slips:
+                    self.disc(s, gx, gy, w, color, z)
+
+    def slip_ramps(self, s):
+        """Where a road meets a car ferry: a steel ramp off the end of the deck, a
+        hinge line, and a cluster of piles either side for the boat to lie against."""
+        p = self.p
+        for (ex, ey), ((bx, by), rc) in self.slips.items():
+            dx, dy = ex - bx, ey - by
+            L = math.hypot(dx, dy)
+            if L < 1e-6:
+                continue
+            ux, uy = dx / L, dy / L
+            w = ROAD_W[rc]
+            nx, ny = -uy * w, ux * w
+            out = 0.22
+            plate = [p(ex + nx, ey + ny), p(ex + ux * out + nx * 0.9, ey + uy * out + ny * 0.9),
+                     p(ex + ux * out - nx * 0.9, ey + uy * out - ny * 0.9), p(ex - nx, ey - ny)]
+            pygame.draw.polygon(s, (112, 118, 126), plate)
+            pygame.draw.line(s, (70, 74, 80), p(ex + nx, ey + ny), p(ex - nx, ey - ny))
+            pygame.draw.line(s, (150, 156, 162), plate[1], plate[2])
+            for side in (1, -1):
+                cx = ex + ux * 0.12 + nx * side * 1.9
+                cy = ey + uy * 0.12 + ny * side * 1.9
+                for ox, oy in ((0, 0), (0.07, 0.04), (-0.04, 0.07)):
+                    sx, sy = p(cx + ox, cy + oy)
+                    s.fill((70, 54, 40), (int(sx), int(sy) - 3, 2, 4))
+                    s.fill((120, 96, 70), (int(sx), int(sy) - 3, 2, 1))
 
     def dashes(self, s, pts, off, on, period, color, trim, z=0):
         """Dashed (or solid when on >= period) line along a polyline, offset
@@ -989,6 +1044,7 @@ class CityRenderer:
         white = (220, 220, 210)
         for (rc, pts), (ow, lanes) in zip(roads, road_meta):
             self.markings(s, rc, pts, ow, lanes, ROAD_W[rc] + 0.15)
+        self.slip_ramps(s)
         # clear markings out of junction boxes (centre lines shouldn't cross them)
         for (jx, jy), (deg, wmax, rcmax) in self.junctions.items():
             if up.get((round(jx, 2), round(jy, 2)), 0) > 0:

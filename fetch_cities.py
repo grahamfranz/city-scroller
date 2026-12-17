@@ -891,6 +891,7 @@ def bake(osm, bbox, lat, climate=None):
     for (x, y), (rc, br) in road_tiles.items():
         base = grid[y, x]
         bridge = br and base in (WATER, POOL, PIER)   # only real bridges over water are raised
+        bridge = bridge or base == PIER        # a road out along a pier or ferry slip: a deck on piles
         if base in (WATER, POOL) and not bridge:
             continue      # quay street skimming the water: keep the water tile
         grid[y, x] = ROAD
