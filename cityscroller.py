@@ -42,7 +42,7 @@ import pygame  # noqa: E402
 
 DATA_DIR = os.path.expanduser("~/.local/share/city-scroller/cities")
 CACHE_DIR = os.path.expanduser("~/.cache/city-scroller")
-RENDER_VERSION = 47
+RENDER_VERSION = 48
 
 TW, TH = 32, 16          # tile diamond size in base pixels
 HW, HH = TW // 2, TH // 2
@@ -2122,6 +2122,31 @@ class CityRenderer:
                             stack.append((nx, ny))
                 rec = self.brecs[bids[y][x]] if (bids and self.brecs and bids[y][x]) else None
                 info.append(self.describe(t, self.h[y][x], tiles, rec, cid))
+        # A church mapped in parts (nave, transepts, tower...) is one church: of the
+        # church buildings that touch, only the tallest -- the tower -- gets a spire.
+        seen = set()
+        for cid, b in enumerate(info):
+            if b.get("kind") != "church" or cid in seen:
+                continue
+            group, todo = [], [cid]
+            seen.add(cid)
+            while todo:
+                c = todo.pop()
+                group.append(c)
+                for x, y in info[c]["tiles"]:
+                    for dx in (-1, 0, 1):
+                        for dy in (-1, 0, 1):
+                            nx, ny = x + dx, y + dy
+                            if 0 <= nx < n and 0 <= ny < n:
+                                o = comp[ny][nx]
+                                if o >= 0 and o not in seen and info[o].get("kind") == "church":
+                                    seen.add(o)
+                                    todo.append(o)
+            top = max(group, key=lambda c: (info[c]["levels"], -info[c]["size"]))
+            main = info[max(group, key=lambda c: info[c]["size"])]
+            for c in group:
+                info[c]["spire"] = c == top
+                info[c]["walls"], info[c]["roof"] = main["walls"], main["roof"]   # one church, one stone
         return comp, info
 
     def pick_tall(self, info):
@@ -2418,7 +2443,7 @@ class CityRenderer:
                 self.quad(s, inner, shade(top_c, 1.15))
             self.roof_details(s, x, y, b, h, top_c, wall)
 
-        if kind == "church" and (x, y) == b["first"]:
+        if kind == "church" and (x, y) == b["first"] and b.get("spire", True):
             self.spire(s, x + 0.5, y + 0.5, h, b)
         if kind == "mosque" and (x, y) == b["first"] and b["size"] > 1:
             self.minaret(s, x + 0.3, y + 0.3, h, b)
