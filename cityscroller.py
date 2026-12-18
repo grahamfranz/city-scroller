@@ -5942,12 +5942,19 @@ class Saver:
                 shed(spots[col], int(sx) - 20, int(sy) - 10, lim)
                 for k in (-1, 0):
                     self.put(view, int(sx) + k, int(sy) - 3, mix(col, (255, 255, 255), 0.4), lim)
-        for sx, sy, ph in c.beacons:                       # red lights on tall things
+        # red lights on tall things: added on as light, so at dawn and dusk they fade
+        # out against the lit roofs instead of showing as dark specks
+        k = max(0.0, min(1.0, (self.night_level - 0.3) / 0.45))
+        vw_, vh_ = view.get_size()
+        for sx, sy, ph in c.beacons if k > 0.05 else ():
             if (self.calm or (now * 0.55 + ph) % 1.0 < 0.5) and self.visible(sx, sy, 2):
                 x, y = sx - ix, sy - iy
-                view.fill((150, 24, 22), (x - 1, y, 3, 1))
-                view.fill((150, 24, 22), (x, y - 1, 1, 3))
-                view.fill((255, 84, 70), (x, y, 1, 1))
+                for dx, dy in ((0, 0), (-1, 0), (1, 0), (0, -1), (0, 1)):
+                    if 0 <= x + dx < vw_ and 0 <= y + dy < vh_:
+                        r, g, b = view.get_at((x + dx, y + dy))[:3]
+                        want = (255, 84, 70) if dx == dy == 0 else \
+                            (min(255, r + 110), int(g * 0.45), int(b * 0.45))    # redden, never darken
+                        view.set_at((x + dx, y + dy), mix((r, g, b), want, k))
         for x, y in c.tvs:                                 # somebody's watching television
             if self.visible(x, y, 0):
                 f = 0.62 if self.calm else 0.62 + 0.38 * math.sin(int(now * 5 + x) * 12.9898 + y)
@@ -6576,6 +6583,7 @@ class Saver:
                 px[sel] = was
                 del px
         if night > 0.3:
+            self.night_level = night
             self.draw_night(view, now, ix, iy, lamps)
             head = (255, 250, 214)
             for x, y, lim in carriages:     # lit train windows
