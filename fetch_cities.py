@@ -10,6 +10,7 @@ Usage:
     fetch_cities.py --rebake        # re-bake from cached raw OSM data (no network)
     fetch_cities.py --add-rail-tunnels   # add railway tunnels to older raw caches
     fetch_cities.py --add-climate   # add climate records to cities fetched by older versions
+    fetch_cities.py --add-places    # add town / village centres to cities fetched by older versions
     fetch_cities.py --check         # show per-city sanity metrics (bakes warn on big swings)
     fetch_cities.py "Name" lat lon  # fetch a single extra city
 """
@@ -139,11 +140,25 @@ def parse_num(v):
 
 
 # ---------------------------------------------------------------- download ---
+PLACE_KINDS = "city|town|village|hamlet|suburb|quarter|neighbourhood"
+# how far a settlement reaches from its centre point (metres) when the map gives no population
+PLACE_REACH = {"city": 2000, "town": 900, "suburb": 600, "quarter": 400, "neighbourhood": 300,
+               "village": 300, "hamlet": 120}
+
+
+def places_bbox(s, w, n, e, pad_m=3000):
+    """The map's box widened a few km: a town centred just outside still reaches in."""
+    dlat = pad_m / 111320.0
+    dlon = pad_m / (111320.0 * math.cos(math.radians((s + n) / 2)))
+    return f"{s - dlat},{w - dlon},{n + dlat},{e + dlon}"
+
+
 def overpass_query(lat, lon, half_m):
     dlat = half_m / 111320.0
     dlon = half_m / (111320.0 * math.cos(math.radians(lat)))
     s, w, n, e = lat - dlat, lon - dlon, lat + dlat, lon + dlon
     bbox = f"{s},{w},{n},{e}"
+    wide = places_bbox(s, w, n, e)
     q = f"""
 [out:json][timeout:180][maxsize:536870912];
 (
@@ -169,6 +184,7 @@ def overpass_query(lat, lon, half_m):
   node["natural"="tree"]({bbox});
   node["amenity"="fountain"]({bbox});
   way["route"="ferry"]({bbox});
+  node["place"~"^({PLACE_KINDS})$"]({wide});
 );
 out geom qt;
 """
@@ -938,6 +954,17 @@ def bake(osm, bbox, lat, climate=None):
                 bids[y, x] = 0
 
     add_missing_homes(ways, grid, bids, cover, buildings, line_tiles, tproj)
+    settlements = []
+    for tags, el in nodes:
+        kind = tags.get("place")
+        if kind in PLACE_REACH:
+            gx, gy = tproj(el)
+            pop = parse_num(tags.get("population"))
+            reach = PLACE_REACH[kind]
+            if pop and kind in ("city", "town", "village", "hamlet"):
+                reach = max(reach * 0.5, min(4000, 5.6 * math.sqrt(pop)))   # ~100 m2 of town a head
+            settlements.append((gx, gy, reach / TILE_M, kind, tags.get("name", "")))
+    add_settlements(settlements, grid, aux, bids, cover, buildings)
 
     # ---------------------------------------------------------- objects
     objects = []
@@ -1207,7 +1234,7 @@ def fetch_city(name, lat, lon, force=False):
     climate = fetch_climate(lat, lon)
     with open(raw, "w") as f:
         json.dump({"osm": osm, "bbox": bbox, "name": name, "lat": lat, "lon": lon,
-                   "climate": climate, "rail_tunnels": True}, f)
+                   "climate": climate, "rail_tunnels": True, "places": True}, f)
     save(fn, name, lat, lon, bake(osm, bbox, lat, climate))
     return True
 
@@ -1245,6 +1272,41 @@ out geom qt;"""
         with open(path, "w") as f:
             json.dump(r, f)
         print(f"  {raw}: +{len(new)} rail tunnel ways", flush=True)
+        time.sleep(3)
+
+
+def add_places():
+    """Fetch town / village centre points for raw caches made before they were part
+    of the download; then --rebake."""
+    for raw in sorted(os.listdir(RAW_DIR)):
+        path = os.path.join(RAW_DIR, raw)
+        with open(path) as f:
+            r = json.load(f)
+        if r.get("places"):
+            continue
+        q = f"""[out:json][timeout:60];
+node["place"~"^({PLACE_KINDS})$"]({places_bbox(*r["bbox"])});
+out qt;"""
+        for attempt in range(5):
+            try:
+                body = urllib.parse.urlencode({"data": q}).encode()
+                req = urllib.request.Request(OVERPASS, data=body, headers={"User-Agent": UA})
+                with urllib.request.urlopen(req, timeout=90) as resp:
+                    extra = json.load(resp).get("elements", [])
+                break
+            except Exception as ex:
+                print(f"    {raw}: error ({ex}); retrying", flush=True)
+                time.sleep(20 * (attempt + 1))
+        else:
+            print(f"    {raw}: giving up")
+            continue
+        have = {(el["type"], el["id"]) for el in r["osm"]["elements"]}
+        new = [el for el in extra if (el["type"], el["id"]) not in have]
+        r["osm"]["elements"] += new
+        r["places"] = True
+        with open(path, "w") as f:
+            json.dump(r, f)
+        print(f"  {raw}: +{len(new)} places", flush=True)
         time.sleep(3)
 
 
@@ -1331,6 +1393,90 @@ def add_missing_homes(ways, grid, bids, cover, buildings, line_tiles, tproj):
                     break
 
 
+def add_settlements(places, grid, aux, bids, cover, buildings):
+    """Towns and villages whose streets are mapped but whose buildings mostly aren't
+    (much of South America, Africa and Asia): line the streets near each settlement's
+    centre with made-up houses, thinning out towards its edge, and some shops on the
+    main roads near the middle.  Only where next to nothing is mapped round about,
+    so a well-mapped city is left exactly as the map has it."""
+    if not places:
+        return
+    size = grid.shape[0]
+    built = np.isin(grid, (RES, COM, IND, CIVIC))
+    road = grid == ROAD
+    rc = np.where(road, aux & 3, 0)
+    # mapped buildings and streets in the 9 x 9 tiles round each tile
+    pad = lambda a: np.pad(a.astype(np.int32), 4)
+    def box(a):
+        c = pad(a).cumsum(0).cumsum(1)
+        c = np.pad(c, ((1, 0), (1, 0)))
+        return c[9:, 9:] - c[:-9, 9:] - c[9:, :-9] + c[:-9, :-9]
+    mapped = box(built)
+    streets = box(road & (rc < 3))
+    # and across the half kilometre round about: a well-mapped town has plenty of
+    # buildings for its streets (0.25-1 building tiles a street tile); one whose
+    # buildings nobody has traced has next to none
+    def wide(a, k=12):
+        c = np.pad(np.pad(a.astype(np.int64), k).cumsum(0).cumsum(1), ((1, 0), (1, 0)))
+        m = 2 * k + 1
+        return c[m:, m:] - c[:-m, m:] - c[m:, :-m] + c[:-m, :-m]
+    untraced = wide(built) < 0.1 * np.maximum(wide(road), 1)
+    untraced &= box(np.isin(grid, (PARK, FOREST, PITCH, CEMETERY))) < 20   # not a drive through a park
+    ys, xs = np.mgrid[0:size, 0:size]
+    reach = np.zeros((size, size))          # 1 at a centre, 0 at the settlement's edge
+    core = np.zeros((size, size), bool)
+    for gx, gy, r, kind, _name in places:
+        d = np.hypot(xs + 0.5 - gx, ys + 0.5 - gy) / max(r, 1)
+        reach = np.maximum(reach, np.clip((1 - d) / 0.4, 0, 1))
+        if kind in ("city", "town"):
+            core |= d < 0.35
+    if not reach.any():
+        return
+    open_ground = np.isin(grid, (GRASS, LU_RES, LU_COM, LU_IND))
+    side = np.zeros((size, size), bool)        # next to a street (not a motorway)
+    main = np.zeros((size, size), bool)        # next to a main road
+    for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+        sh = lambda a: np.roll(np.roll(a, dy, 0), dx, 1)
+        side |= sh(road & (rc < 3) & (rc > 0))
+        main |= sh(road & (rc == 2))
+    cand = open_ground & side & (reach > 0) & (mapped <= 6) & (streets >= 4) & (bids == 0) & untraced
+    cand[0, :] = cand[-1, :] = cand[:, 0] = cand[:, -1] = False
+    names = "/".join(sorted(p[4] for p in places))
+    rng = random.Random(f"settle {names} {int(cand.sum())}")
+    added = 0
+    for y, x in zip(*np.nonzero(cand)):
+        if rng.random() > 0.85 * reach[y, x]:
+            continue
+        base = grid[y, x]
+        if base == LU_IND:
+            zone, lv = IND, rng.choice((1.5, 2, 2))
+        elif base == LU_COM or (main[y, x] and core[y, x] and rng.random() < 0.45):
+            zone, lv = COM, rng.choice((2, 2, 3, 3, 4))
+        else:
+            zone = RES
+            lv = rng.choice((2, 3, 3, 4)) if core[y, x] else rng.choice((1.6, 1.6, 2, 2, 2.5))
+        buildings.append({"lv": lv, "kind": None, "wall": None, "roof": None, "shape": None,
+                          "part": False, "guessed": True})
+        grid[y, x], bids[y, x], cover[y, x] = zone, len(buildings) - 1, 0.6
+        added += 1
+    # busier parts: a second row behind the street, so blocks aren't hollow
+    filled = np.isin(grid, (RES, COM)) & ~built
+    behind = np.zeros((size, size), bool)
+    for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+        behind |= np.roll(np.roll(filled, dy, 0), dx, 1)
+    second = open_ground & behind & ~side & (reach > 0.5) & (mapped <= 6) & (bids == 0) & untraced
+    second[0, :] = second[-1, :] = second[:, 0] = second[:, -1] = False
+    for y, x in zip(*np.nonzero(second)):
+        if rng.random() > 0.7 * reach[y, x]:
+            continue
+        lv = rng.choice((2, 3, 3)) if core[y, x] else rng.choice((1.6, 2, 2))
+        buildings.append({"lv": lv, "kind": None, "wall": None, "roof": None, "shape": None,
+                          "part": False, "guessed": True})
+        grid[y, x], bids[y, x], cover[y, x] = RES, len(buildings) - 1, 0.6
+        added += 1
+    return added
+
+
 def rebake_all():
     """Re-run the baking step from cached raw OSM data (no network)."""
     for raw in sorted(os.listdir(RAW_DIR)):
@@ -1371,6 +1517,8 @@ if __name__ == "__main__":
         add_rail_tunnels()
     elif "--add-climate" in args:
         add_climate()
+    elif "--add-places" in args:
+        add_places()
     elif "--rebake" in args:
         rebake_all()
     elif len(args) == 3:

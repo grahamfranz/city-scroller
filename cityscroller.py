@@ -99,6 +99,7 @@ BRICK = [(160, 82, 62), (178, 104, 76), (140, 76, 64), (196, 150, 112), (150, 13
 STONE = [(222, 216, 200), (206, 196, 176), (232, 228, 220), (214, 190, 150), (200, 170, 130)]
 COM_WALLS = [(112, 148, 182), (88, 124, 160), (150, 160, 170), (120, 160, 160),
              (176, 168, 150), (96, 110, 130), (190, 186, 176), (70, 96, 120)]
+EARTH_WALLS = [(206, 180, 140), (190, 160, 122), (214, 198, 164), (178, 150, 116), (222, 212, 188)]
 STORE_WALLS = [(206, 198, 180), (190, 178, 158), (214, 210, 200), (184, 182, 176), (196, 168, 140)]
 IND_WALLS = [(176, 160, 128), (150, 144, 136), (168, 150, 110), (130, 130, 124),
              (180, 120, 90)]
@@ -2327,6 +2328,11 @@ class CityRenderer:
                                   "greenhouse": (170, 210, 190), "garage": (160, 160, 156)}[kind]
             b["roof"] = roof or {"hospital": (200, 200, 196), "station": (150, 170, 180),
                                  "greenhouse": (190, 226, 210), "garage": (130, 130, 128)}[kind]
+        elif zone == RES and lv <= 2.6 and (self.dry == 2 or self.dry and self.hot) and not shape:
+            b["kind"] = "house"                 # hot dry country: flat roofs, earth and stone
+            b["walls"] = wall or rng.choice(EARTH_WALLS)
+            b["roof"] = roof or shade(b["walls"], 0.88)
+            b["flat"] = True
         elif zone == RES and lv <= 2.6:
             b["kind"] = "house"
             b["walls"] = wall or rng.choice(RES_WALLS)
@@ -2358,8 +2364,8 @@ class CityRenderer:
 
         pitched = shape in ("gabled", "hipped", "pyramidal", "gambrel", "saltbox", "half-hipped",
                             "side_hipped", "mansard", "round") or \
-            (shape is None and b["kind"] in ("house", "church"))
-        if b["kind"] == "house" and not b["rect"]:
+            (shape is None and b["kind"] in ("house", "church") and not b.get("flat"))
+        if b["kind"] == "house" and not b["rect"] and not b.get("flat"):
             b["roofmode"] = "tilehip"
         elif pitched and b["rect"] and b["size"] <= 40:
             b["roofmode"] = "hip" if shape in ("hipped", "pyramidal", "half-hipped", "side_hipped") \
