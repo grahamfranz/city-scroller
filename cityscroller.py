@@ -42,7 +42,7 @@ import pygame  # noqa: E402
 
 DATA_DIR = os.path.expanduser("~/.local/share/city-scroller/cities")
 CACHE_DIR = os.path.expanduser("~/.cache/city-scroller")
-RENDER_VERSION = 50
+RENDER_VERSION = 51
 
 TW, TH = 32, 16          # tile diamond size in base pixels
 HW, HH = TW // 2, TH // 2
@@ -1026,6 +1026,26 @@ class CityRenderer:
             out = [(0, 0.2, 0.45, yellow if self.yellow_centre else white)]
         return out + [(sg * w * j / per, 0.2, 0.5, white) for j in range(1, per) for sg in (-1, 1)]
 
+    def country(self, gx, gy):
+        """Open country here: lanes without pavements, markings or lamps."""
+        if getattr(self, "_busy", None) is None:
+            self._busy = built_up(self.data)
+        n = self.n
+        return self._busy[min(n - 1, max(0, int(gy))), min(n - 1, max(0, int(gx)))] < 0.15
+
+    def runs(self, pts, rural):
+        """A polyline cut where it passes between town and open country."""
+        out, cur, flag = [], [pts[0]], None
+        for a, b in zip(pts, pts[1:]):
+            f = self.country((a[0] + b[0]) / 2, (a[1] + b[1]) / 2)
+            if flag is not None and f != flag:
+                out.append((cur, flag))
+                cur = [a]
+            cur.append(b)
+            flag = f
+        out.append((cur, bool(flag)))
+        return [p for p, f in out if f == rural and len(p) > 1]
+
     def draw_network(self, s):
         roads, road_meta = self.flat_roads()
         up = self.over.zn
@@ -1039,12 +1059,17 @@ class CityRenderer:
         # sidewalks, then asphalt, then markings
         for rc, pts in roads:
             if rc < 3:
-                self.ribbon(s, pts, ROAD_W[rc] + 0.12, SIDEWALK)
+                for run in self.runs(pts, False):          # no pavements out in the country
+                    self.ribbon(s, run, ROAD_W[rc] + 0.12, SIDEWALK)
         for rc, pts in sorted(roads, key=lambda r: r[0]):
             self.ribbon(s, pts, ROAD_W[rc], ASPHALT_HW if rc == 3 else ASPHALT)
         white = (220, 220, 210)
         for (rc, pts), (ow, lanes) in zip(roads, road_meta):
-            self.markings(s, rc, pts, ow, lanes, ROAD_W[rc] + 0.15)
+            if rc == 1:                                    # country lanes: no lines
+                for run in self.runs(pts, False):
+                    self.markings(s, rc, run, ow, lanes, ROAD_W[rc] + 0.15)
+            else:
+                self.markings(s, rc, pts, ow, lanes, ROAD_W[rc] + 0.15)
         self.slip_ramps(s)
         # clear markings out of junction boxes (centre lines shouldn't cross them)
         for (jx, jy), (deg, wmax, rcmax) in self.junctions.items():
@@ -1080,6 +1105,7 @@ class CityRenderer:
                     at.setdefault(tuple(q), []).append((rc, pts, i))
         for (jx, jy), (deg, wmax, rcmax) in self.junctions.items():
             if rcmax >= 3 or deg < 3 or crowded((jx, jy)) or self.is_bridge(int(jx), int(jy)) or \
+                    self.country(jx, jy) or \
                     up.get((round(jx, 2), round(jy, 2)), 0) > 0:
                 continue
             arms = at.get((jx, jy), ())
@@ -2282,6 +2308,9 @@ class CityRenderer:
             (near is None or near < 3.5 if guessed else lv <= 2)
         if store:
             lv = 2
+        elif guessed and zone in (RES, COM) and not kind and self.country(mx, my):
+            # out in open country the nearest mapped heights may be the town's: a farmhouse
+            lv = rng.choice((1.6, 2, 2, 2.5))
         elif guessed and near:
             # like the neighbours whose heights are mapped (Copacabana's towers,
             # a street of row houses), give or take
@@ -3217,10 +3246,11 @@ class CityRenderer:
                     cx, cy = x0 + ux * t, y0 + uy * t
                     z = self.over.z((round(x0, 2), round(y0, 2)), (round(x1, 2), round(y1, 2)), t / L)
                     t += step
-                    if busy[min(n - 1, max(0, int(cy))), min(n - 1, max(0, int(cx)))] < 0.06 and not any(
+                    here = busy[min(n - 1, max(0, int(cy))), min(n - 1, max(0, int(cx)))]
+                    if here < 0.08 or here < 0.15 and not any(
                             math.hypot(qx - cx, qy - cy) < 1.3 for dx in (-1, 0, 1) for dy in (-1, 0, 1)
                             for qx, qy in crossings.get((int(cx) + dx, int(cy) + dy), ())):
-                        continue                        # an unlit country road
+                        continue                        # an unlit country road (deep in it, even the junctions)
                     for sd in (side, -side):            # the other kerb if this one won't do
                         gx, gy = cx - uy * off * sd, cy + ux * off * sd
                         # (the arm reaches towards the road, as seen on screen)
