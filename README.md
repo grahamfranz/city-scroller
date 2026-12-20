@@ -1,6 +1,6 @@
 # City Scroller
 
-![Amsterdam in City Scroller](docs/screenshot.png)
+![Saint-Émilion in City Scroller](docs/screenshot.png)
 
 A screensaver that drifts over pixel-art maps of real cities, drawn from OpenStreetMap
 and lit for the actual time, season and weather in each place.
@@ -81,7 +81,6 @@ map but no buildings yet get made-up homes.
 - Places where OpenStreetMap has streets but few buildings get made-up homes along the
   streets, so they look lived in but won't match the real houses.
 - Every road and building sits on flat ground: there are no hills.
-- Now and then a car disappears where a one-way street ends in the middle of the map.
 - The first time each place is shown it takes a few seconds to draw; `--prerender` does
   this ahead of time.
 - Tested with the XFCE screensaver on Linux only.
