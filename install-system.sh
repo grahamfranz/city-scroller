@@ -4,6 +4,7 @@
 # so we symlink the script there and point the .desktop entry at the link.
 set -e
 SRC="$(cd "$(dirname "$0")" && pwd)/cityscroller.py"
+install -d /usr/libexec/xscreensaver
 ln -sf "$SRC" /usr/libexec/xscreensaver/city-scroller
 install -d /usr/local/share/applications/screensavers
 cat > /usr/local/share/applications/screensavers/city-scroller.desktop <<DESK

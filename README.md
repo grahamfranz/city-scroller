@@ -17,15 +17,25 @@ and lit for the actual time, season and weather in each place.
 
 ## Getting started
 
-Needs Python 3 with pygame, numpy and Pillow. The installer is for XFCE's screensaver.
+Needs Python 3.11 or newer with pygame (or pygame-ce), numpy and Pillow. The screensaver
+runs with the system's `python3`, so install them there, not only in a virtual environment:
 
 ```sh
-./fetch_cities.py            # download the cities in cities.txt
+sudo dnf install python3-pygame python3-numpy python3-pillow     # Fedora
+sudo apt install python3-pygame python3-numpy python3-pil        # Debian, Ubuntu
+pip install --user pygame-ce numpy Pillow                        # elsewhere
+```
+
+(Use pygame-ce with pip on the newest Python releases: plain pygame may have no build for them yet.)
+
+```sh
+./fetch_cities.py            # download the cities in cities.txt (takes a while)
 ./cityscroller.py            # preview in a window (N = next city, Esc = quit)
 sudo ./install-system.sh     # make it available to xfce4-screensaver
 ```
 
-Then choose "City Scroller" in the XFCE screensaver settings.
+Then choose "City Scroller" in the XFCE screensaver settings. The installer links to this
+folder, so leave it where it is. The map server is often busy: fetching retries on its own.
 
 ## Adding places
 
