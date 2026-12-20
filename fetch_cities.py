@@ -1094,6 +1094,46 @@ def bake(osm, bbox, lat, climate=None):
                         gx, gy = x0 + (x1 - x0) * t, y0 + (y1 - y0) * t
                         if inside(gx, gy):
                             objects.append(["tree", round(gx, 2), round(gy, 2), 0])
+    # a fountain mapped at the kerb can fall inside the drawn street: out onto the
+    # pavement beside it, or gone if there is no room there
+    road_w = {1: 0.24, 2: 0.32, 3: 0.44}
+    by_tile = {}
+    for rc, pts in road_lines:
+        for a, b in zip(pts, pts[1:]):
+            for tx in range(int(min(a[0], b[0])) - 1, int(max(a[0], b[0])) + 2):
+                for ty in range(int(min(a[1], b[1])) - 1, int(max(a[1], b[1])) + 2):
+                    by_tile.setdefault((tx, ty), []).append((a, b, road_w[rc]))
+
+    def nearest_road(gx, gy):
+        best = None
+        for a, b, w in by_tile.get((int(gx), int(gy)), ()):
+            vx, vy = b[0] - a[0], b[1] - a[1]
+            L2 = vx * vx + vy * vy or 1e-9
+            t = max(0.0, min(1.0, ((gx - a[0]) * vx + (gy - a[1]) * vy) / L2))
+            px, py = a[0] + vx * t, a[1] + vy * t
+            d = math.hypot(gx - px, gy - py)
+            if best is None or d - w < best[0]:
+                best = (d - w, px, py, d, w, vx, vy)
+        return best
+    keep = []
+    for o in objects:
+        if o[0] == "fountain" and not o[3]:
+            hit = nearest_road(o[1], o[2])
+            if hit and hit[0] < 0.12:
+                _, px, py, d, w, vx, vy = hit
+                if d > 1e-3:
+                    nx, ny = (o[1] - px) / d, (o[2] - py) / d
+                else:
+                    L = math.hypot(vx, vy) or 1
+                    nx, ny = -vy / L, vx / L
+                gx, gy = px + nx * (w + 0.32), py + ny * (w + 0.32)
+                again = nearest_road(gx, gy) if inside(gx, gy) else None
+                if not inside(gx, gy) or grid[int(gy), int(gx)] in (RES, COM, IND, CIVIC, WATER) or \
+                        again and again[0] < 0.28:
+                    continue                    # no room beside the street
+                o = ["fountain", round(gx, 2), round(gy, 2), 0]
+        keep.append(o)
+    objects[:] = keep
     # construction sites get a crane
     seen_cons = set()
     for y in range(GRID):
