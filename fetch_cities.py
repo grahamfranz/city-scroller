@@ -894,6 +894,8 @@ def bake(osm, bbox, lat, climate=None):
             lanes = 0
         for g in geoms:
             pts = [tproj(p) for p in g]
+            if tags.get("oneway") == "-1":
+                pts = pts[::-1]                 # one-way against the way it was drawn
             if len(pts) > 1:
                 road_lines.append([rc, [[round(a, 2), round(b, 2)] for a, b in pts]])
                 road_meta.append([oneway, lanes])

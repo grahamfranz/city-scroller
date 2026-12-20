@@ -3722,6 +3722,24 @@ class City:
                         through, local = TRAFFIC.get(rc, TRAFFIC[1])
                         b = float(busy[min(n - 1, max(0, int(my))), min(n - 1, max(0, int(mx)))])
                         self.traffic[(i, j)] = self.traffic[(j, i)] = through + local * b
+        # one-way streets: the steps against the way they run
+        self.no_entry = set()
+        metas = self.data.get("road_meta") or []
+        for (rc, pts), m in zip(self.data.get("roads") or [], metas):
+            if not m[0]:
+                continue
+            for pc in clip_polyline(pts, n):
+                ids = [index[(round(q[0], 2), round(q[1], 2))] for q in pc]
+                for i, j in zip(ids, ids[1:]):
+                    if i != j:
+                        self.no_entry.add((j, i))
+        two_way = {(i, j) for i, j in self.traffic if (i, j) not in self.no_entry and (j, i) not in self.no_entry}
+        self.no_entry -= two_way          # (a one-way and a two-way road sharing a stretch)
+        # where cars come in from beyond the map: an open end at the edge, leading inwards
+        adj = self.road_graph[1]
+        self.entries = [i for i, q in enumerate(self.road_graph[0]) if len(adj[i]) == 1 and
+                        min(q[0], q[1], n - q[0], n - q[1]) < 0.6 and
+                        (i, adj[i][0]) not in self.no_entry]
 
     def place_cars(self, rng):
         """Cars for this hour, spread over the roads by how busy each one is."""
@@ -3737,7 +3755,11 @@ class City:
         cars = []
         for a, b in (rng.choices(segs, load, k=count) if count else ()):
             car = GraphMover(self, self.road_graph, rng, rng.uniform(0.9, 1.7), 0.11)
-            car.a, car.b = (a, b) if rng.random() < 0.5 else (b, a)
+            if (a, b) in self.no_entry:
+                a, b = b, a
+            elif (b, a) not in self.no_entry and rng.random() < 0.5:
+                a, b = b, a
+            car.a, car.b = a, b
             car.t = rng.random() * car.seg_len()
             cars.append(car)
         return cars
@@ -4783,6 +4805,11 @@ class GraphMover:
 
     def choose(self, cur, prev):
         opts = self.adj[cur]
+        if self.net_kind == "road":
+            ban = self.city.no_entry
+            opts = [o for o in opts if (cur, o) not in ban]
+            if not opts or opts == [prev] and (prev, cur) in ban:
+                return None             # the end of a one-way street: off the map, in again elsewhere
         fwd = [o for o in opts if o != prev] or opts
         if len(fwd) > 1 and self.net_kind == "road":
             # straight on is likeliest, and busy roads draw more cars than quiet ones
@@ -4826,15 +4853,44 @@ class GraphMover:
                 q = self.city.portal_exit.get((self.net_kind, self.b))
                 if q is None:
                     q = self.rng.choice([o for o in self.portals if o != self.b])
+                if self.net_kind == "road" and (q, self.adj[q][0]) in self.city.no_entry:
+                    # that mouth only leads in: out of the nearest one that leads out
+                    ban, nq = self.city.no_entry, self.nodes[q]
+                    outs = [o for o in self.portals if o != self.b and (o, self.adj[o][0]) not in ban]
+                    if not outs:
+                        self.reenter()
+                        L = self.seg_len()
+                        continue
+                    q = min(outs, key=lambda o: math.dist(self.nodes[o], nq))
                 self.a, self.b = q, self.adj[q][0]
                 self._from = None
                 self.t = 0
                 self.through_tunnel()
             else:
                 nxt = self.ahead()
+                if nxt is None:
+                    self.reenter()
+                    L = self.seg_len()
+                    continue
                 self._from = (self.a, self.b)          # (where we came from, the bend)
                 self.a, self.b = self.b, nxt
             L = self.seg_len()
+
+    def reenter(self):
+        """Gone off the map at the end of a one-way street: drive in again at another edge."""
+        ins = self.city.entries
+        if ins:
+            self.a = self.rng.choice(ins)
+            self.b = self.adj[self.a][0]
+        else:                           # (no way in at the edges: anywhere, the right way round)
+            ban = self.city.no_entry
+            while True:
+                a = self.rng.randrange(len(self.adj))
+                ok = [o for o in self.adj[a] if (a, o) not in ban]
+                if ok:
+                    self.a, self.b = a, self.rng.choice(ok)
+                    break
+        self.t, self._from, self._ab = 0, None, None
 
     def rounded(self, L):
         """Where we are, with bends taken as curves: (gx, gy, dx, dy) on the centre line."""
