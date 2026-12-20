@@ -66,3 +66,8 @@ the weather, to within about 1 km. Offline, it makes the weather up.
 
 Map data © [OpenStreetMap](https://www.openstreetmap.org/copyright) contributors (ODbL).
 Weather and climate data by [Open-Meteo](https://open-meteo.com/) (CC BY 4.0).
+
+## License
+
+The code is under the [MIT License](LICENSE). Map data fetched from OpenStreetMap stays under
+the ODbL, and the screenshot shows OpenStreetMap data, so the credit above applies to it.
