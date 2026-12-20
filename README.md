@@ -37,6 +37,16 @@ sudo ./install-system.sh     # make it available to xfce4-screensaver
 Then choose "City Scroller" in the XFCE screensaver settings. The installer links to this
 folder, so leave it where it is. The map server is often busy: fetching retries on its own.
 
+### Plain xscreensaver
+
+The installer is only tested with XFCE. With xscreensaver itself, run the installer anyway
+(it puts the program where xscreensaver looks for hacks), then add this line to the
+`programs:` list in `~/.xscreensaver` and pick "City Scroller" in `xscreensaver-settings`:
+
+```
+  "City Scroller"   /usr/libexec/xscreensaver/city-scroller   \n\
+```
+
 ## Adding places
 
 ```sh
@@ -65,6 +75,16 @@ The map, daylight, weather and snow cover are real. Traffic, parked cars, beach 
 cattle are estimates based on the surroundings, the climate and the local time. Missing
 building heights are filled in from the neighbours, and housing areas that have streets on the
 map but no buildings yet get made-up homes.
+
+## Known limits
+
+- Places where OpenStreetMap has streets but few buildings get made-up homes along the
+  streets, so they look lived in but won't match the real houses.
+- Every road and building sits on flat ground: there are no hills.
+- Now and then a car disappears where a one-way street ends in the middle of the map.
+- The first time each place is shown it takes a few seconds to draw; `--prerender` does
+  this ahead of time.
+- Tested with the XFCE screensaver on Linux only.
 
 ## Privacy
 
