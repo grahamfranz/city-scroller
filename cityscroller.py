@@ -42,7 +42,7 @@ import pygame  # noqa: E402
 
 DATA_DIR = os.path.expanduser("~/.local/share/city-scroller/cities")
 CACHE_DIR = os.path.expanduser("~/.cache/city-scroller")
-RENDER_VERSION = 51
+RENDER_VERSION = 52
 
 TW, TH = 32, 16          # tile diamond size in base pixels
 HW, HH = TW // 2, TH // 2
@@ -1045,6 +1045,68 @@ class CityRenderer:
             flag = f
         out.append((cur, bool(flag)))
         return [p for p, f in out if f == rural and len(p) > 1]
+
+    PATH_SKIP = {WATER, POOL, PLAZA, PARKING, PIER} | BUILDING
+
+    def path_runs(self, pts, kind):
+        """The stretches of a footpath, track or lane worth drawing: not on a building,
+        paved square or the water (unless on a bridge), and not a pavement or verge
+        running along a street or railway."""
+        n, bridge = self.n, kind & 4
+        lane = (kind & 3) == 2
+        runs, cur = [], []
+        for a, b in zip(pts, pts[1:]):
+            L = math.hypot(b[0] - a[0], b[1] - a[1])
+            k = max(1, int(L / 0.25 + 0.999))
+            for j in range(k):
+                q0 = (a[0] + (b[0] - a[0]) * j / k, a[1] + (b[1] - a[1]) * j / k)
+                q1 = (a[0] + (b[0] - a[0]) * (j + 1) / k, a[1] + (b[1] - a[1]) * (j + 1) / k)
+                mx, my = (q0[0] + q1[0]) / 2, (q0[1] + q1[1]) / 2
+                x, y = int(mx), int(my)
+                ok = 0 <= mx < n and 0 <= my < n
+                if ok:
+                    t = self.t[y][x]
+                    ok = not (t in self.PATH_SKIP and not (bridge and t in (WATER, POOL)))
+                if ok:
+                    near = 0.06 if lane else 0.2
+                    ok = not any(seg_dist(mx, my, c, d) < w + near
+                                 for c, d, w, _rc in self.seg_index.get((x, y), ())) and \
+                        not any(seg_dist(mx, my, c, d) < 0.3 for c, d in self.rail_index.get((x, y), ()))
+                if ok:
+                    if not cur:
+                        cur = [q0]
+                    cur.append(q1)
+                elif cur:
+                    runs.append(cur)
+                    cur = []
+        if cur:
+            runs.append(cur)
+        return [r for r in runs if math.dist(r[0], r[-1]) > 0.3 or len(r) > 2]
+
+    def draw_paths(self, s):
+        """Footpaths, steps, farm tracks and service lanes: drawn, never driven."""
+        snow = self.season == "snow"
+        path_c = (232, 234, 238) if snow else (220, 210, 180)
+        track_c = (204, 206, 208) if snow else (196, 178, 138)
+        deck_c = (166, 158, 144)
+        lines = self.data.get("paths") or []
+        # lanes (under), then tracks, then footpaths on top
+        for want in (2, 1, 0):
+            for kind, pts in lines:
+                if kind & 3 != want:
+                    continue
+                for run in self.path_runs(pts, kind):
+                    if want == 2:
+                        self.ribbon(s, run, 0.13, ASPHALT)
+                    elif want == 1:
+                        self.ribbon(s, run, 0.075, track_c, caps=False)
+                    elif kind & 4:                   # a footbridge: a narrow deck with its shadow
+                        sh = [(x, y) for x, y in ((q[0] + 0.12, q[1] + 0.12) for q in run)]
+                        self.ribbon(s, sh, 0.06, (40, 70, 120), caps=False)
+                        self.ribbon(s, run, 0.06, deck_c, caps=False)
+                        pygame.draw.lines(s, (110, 104, 96), False, [self.p(*q) for q in run])
+                    else:
+                        pygame.draw.lines(s, path_c, False, [self.p(*q) for q in run])
 
     def draw_network(self, s):
         roads, road_meta = self.flat_roads()
@@ -3376,6 +3438,7 @@ class CityRenderer:
                 self.ground(s, x, d - x)
         self.shores(s)
         self.pitch_overlays(s)
+        self.draw_paths(s)
         if self.road_lines or self.rail_lines:
             self.draw_network(s)
             self.restore_bridges(s)

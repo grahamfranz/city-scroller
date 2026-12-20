@@ -940,6 +940,25 @@ def bake(osm, bbox, lat, climate=None):
                 aux[y, x] = BRIDGE_FLAG if (br and over_water) else 0     # (the next track keeps it)
                 bids[y, x] = 0
 
+    # the lesser ways, drawn but never driven: [kind, points], kind 0 footpath or
+    # steps, 1 farm or forest track, 2 service lane (+4: on a bridge)
+    path_lines = []
+    for tags, rings, _h, geoms in ways:
+        hw = tags.get("highway")
+        if hw not in ("footway", "path", "steps", "cycleway", "bridleway", "track", "service") or \
+                tags.get("area") == "yes" or tags.get("indoor") == "yes" or underground(tags) or \
+                tags.get("covered") == "yes" or tags.get("footway") in ("sidewalk", "crossing") or \
+                tags.get("cycleway") in ("lane", "crossing") or \
+                tags.get("service") in ("alley", "parking_aisle", "drive-through"):
+            continue
+        kind = 1 if hw == "track" else 2 if hw == "service" else 0
+        if tags.get("bridge") not in (None, "no"):
+            kind += 4
+        for g in geoms:
+            pts = [tproj(p) for p in g]
+            if len(pts) > 1:
+                path_lines.append([kind, [[round(a, 2), round(b, 2)] for a, b in pts]])
+
     # pedestrian streets: carve a paved walkway through (like roads, but no cars),
     # so streets visibly continue into pedestrian zones
     for tags, rings, _h, geoms in ways:
@@ -1165,7 +1184,7 @@ def bake(osm, bbox, lat, climate=None):
                 heights[y, x] = int(min(255, round(blist[b]["lv"])))
     return {"tiles": grid, "aux": aux, "heights": heights, "bids": new_bids,
             "buildings": blist, "objects": objects, "ferries": ferries,
-            "roads": road_lines, "road_meta": road_meta, "rails": rail_lines,
+            "roads": road_lines, "road_meta": road_meta, "rails": rail_lines, "paths": path_lines,
             "road_layer": road_layer, "rail_layer": rail_layer,
             "climate": dict(climate, dry=dry) if climate else None,
             "portals": portals, "covered": sorted(covered), "buffers": buffers, "fields": fields,
