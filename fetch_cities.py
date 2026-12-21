@@ -811,9 +811,68 @@ def bake(osm, bbox, lat, climate=None):
 
     outlines = [(t, r, h) for t, r, h, _g in ways if t.get("building") and "building:part" not in t]
     parts = [(t, r, h) for t, r, h, _g in ways if "building:part" in t]
+    # Monuments that aren't buildings to go into -- obelisks, columns, statues -- are drawn
+    # as such; a round building under one big dome, mapped in many parts, as one rotunda
+    def middle(rings):
+        xs, ys = [q[0] for q in rings[0]], [q[1] for q in rings[0]]
+        return (min(xs) + max(xs)) / 2 / SS, (min(ys) + max(ys)) / 2 / SS
+
+    def within(q, rings):
+        x, y, odd = q[0] * SS, q[1] * SS, False
+        for r in rings:
+            for (ax, ay), (bx, by) in zip(r, r[1:] + r[:1]):
+                if (ay > y) != (by > y) and x < (bx - ax) * (y - ay) / (by - ay) + ax:
+                    odd = not odd
+        return odd
+    monuments, gone, rotundas = [], [], []
+    for tags, rings, holes in outlines + parts:
+        if not rings or len(rings[0]) < 4:
+            continue
+        m2 = poly_area(rings) / px_per_m ** 2
+        side, h = math.sqrt(m2), parse_num(tags.get("height")) or 0
+        if tags.get("man_made") == "obelisk":
+            what, h = "obelisk", h or 15
+        elif tags.get("historic") not in ("monument", "memorial") or kind_of(tags) or \
+                tags.get("tower:type") == "bell_tower":
+            continue
+        elif side <= 20 and h >= 3 * side:
+            what = "column"
+        elif m2 <= 80 and h <= 15:
+            what, h = "statue", h or 6
+        else:
+            continue
+        gone.append(rings)
+        monuments.append([what, *(round(v, 2) for v in middle(rings)), h, round(side, 1)])
+    for tags, rings, holes in outlines:
+        m2 = poly_area(rings) / px_per_m ** 2
+        if not 300 < m2 < 6000 or len(rings) != 1:
+            continue
+        r = rings[0]
+        around = sum(math.dist(a, b) for a, b in zip(r, r[1:] + r[:1])) / px_per_m
+        if 4 * math.pi * m2 / around ** 2 < 0.7:
+            continue
+        c = middle(rings)
+        domes = [(t, pr) for t, pr, _h in parts
+                 if t.get("roof:shape") == "dome" and pr and within(middle(pr), rings)]
+        if any(t.get("building:material") == "glass" for t, _pr in domes):
+            continue                                         # a glass bubble, not a hall
+        for t, pr, _h in parts:
+            share = poly_area(pr) / px_per_m ** 2 / m2
+            h = parse_num(t.get("height")) or 0
+            if t.get("roof:shape") == "dome" and 0.25 <= share <= 0.8 and 0 < h < 70 and pr and \
+                    math.dist(middle(pr), c) * 20 < 0.25 * math.sqrt(m2):
+                rotundas.append((rings, [*(round(v, 2) for v in middle(pr)),
+                                         round(math.sqrt(m2 / math.pi) / 20, 2), round(math.sqrt(share), 2), h]))
+                break
+    round_of = {id(r): rec for r, rec in rotundas}
+    skip = gone + [r for r, _ in rotundas]
+    outlines = [o for o in outlines if not any(o[1] is g for g in gone)]
+    parts = [o for o in parts if o[1] and o[1][0] and not any(o[1] is g or within(middle(o[1]), g) for g in skip)]
     # big first so small buildings (and parts) inside larger ones stay visible
     for tags, rings, holes in sorted(outlines, key=lambda a: -poly_area(a[1])):
         add_building(tags, rings, holes, False)
+        if id(rings) in round_of:
+            buildings[-1].update(rotunda=round_of[id(rings)], lv=round(round_of[id(rings)][4] / 3.2, 1))
     for tags, rings, holes in sorted(parts, key=lambda a: -poly_area(a[1])):
         add_building(tags, rings, holes, True)
 
@@ -1240,6 +1299,7 @@ def bake(osm, bbox, lat, climate=None):
     def inside(gx, gy):
         return 0 <= gx < GRID and 0 <= gy < GRID
 
+    objects += [m for m in monuments if inside(m[1], m[2])]
     for tags, el in nodes:
         gx, gy = tproj(el)
         if not inside(gx, gy):
@@ -1266,6 +1326,8 @@ def bake(osm, bbox, lat, climate=None):
                 across = max(1, round(math.hypot(max(xs) - min(xs), max(ys) - min(ys)))) if pool else 0
                 objects.append(["fountain", round(gx, 2), round(gy, 2), across])
         mm = tags.get("man_made")
+        if any(rings is g for g in gone):
+            continue                                         # (already there as a monument)
         if mm in defaults or mm == "tower":
             if mm == "tower" and tags.get("tower:type") not in (None, "communication", "observation",
                                                                  "radio", "television"):

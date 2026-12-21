@@ -43,7 +43,7 @@ import pygame  # noqa: E402
 
 DATA_DIR = os.path.expanduser("~/.local/share/city-scroller/cities")
 CACHE_DIR = os.path.expanduser("~/.cache/city-scroller")
-RENDER_VERSION = 60
+RENDER_VERSION = 61
 
 TW, TH = 32, 16          # tile diamond size in base pixels
 HW, HH = TW // 2, TH // 2
@@ -2771,6 +2771,9 @@ class CityRenderer:
             b["roofmode"] = "mansard"
         else:
             b["roofmode"] = "flat"
+        if rec and rec.get("rotunda"):
+            b["rotunda"], b["roofmode"] = rec["rotunda"], "dome"
+            b["walls"], b["roof"] = wall or (228, 224, 214), roof or (214, 210, 200)
         b["lit"] = rng.uniform(0.05, 0.35)
         b["rng"] = rng
         return b
@@ -2797,6 +2800,10 @@ class CityRenderer:
     def building(self, s, x, y, comp, info):
         cid = comp[y][x]
         b = info[cid]
+        if b.get("rotunda"):
+            if (x, y) == b["last"]:
+                self.rotunda(s, b)
+            return
         p = self.p
         rng = b["rng"]
         h = b["px"]
@@ -3403,7 +3410,7 @@ class CityRenderer:
             s.fill((230, 70, 60), (sx + 7, sy - 20, 3, 2))
 
     def draw_object(self, s, depth, o, ox, oy):
-        kind, gx, gy, hm = o
+        kind, gx, gy, hm = o[:4]
         if kind in ("portal", "buffer"):
             return self.draw_portal(s, depth, kind, hm)
         if kind == "footbridge":
@@ -3444,6 +3451,10 @@ class CityRenderer:
                 tmp.set_at((sx, sy - hh - 1), (255, 60, 60))
                 if hm >= 45:
                     self.beacon(sx, sy - hh - 1, gx, gy)
+            elif kind in ("obelisk", "column", "statue"):
+                self.monument(tmp, kind, sx, sy, hh, o[4])
+                if hm >= 100:
+                    self.beacon(sx, sy - hh - 1, gx, gy)
             elif kind == "lighthouse":
                 for k in range(hh):
                     w = 3 if k < hh * 0.6 else 2
@@ -3483,7 +3494,73 @@ class CityRenderer:
 
         left = int(p(gx, gy)[0]) - TW // 2 - pad
         top = int(p(gx, gy)[1] - hpx) - 30
-        self.stamp(s, depth, left, top, TW + 2 * pad, int(hpx) + 50, int(gx) + int(gy) + 1, draw)
+        self.stamp(s, depth, left, top, TW + 2 * pad, int(hpx) + 50, int(gx) + int(gy) + 1, draw,
+                   LANDMARK if kind in ("obelisk", "column") else 0)
+
+    def monument(self, s, kind, sx, sy, hh, side):
+        """A free-standing monument, light from the left like the buildings."""
+        stone = (226, 220, 206) if kind != "statue" else (190, 184, 172)
+        lit, dark = stone, shade(stone, 0.72)
+
+        def shaft(y0, y1, w0, w1):         # two faces, narrowing from half width w0 to w1
+            pygame.draw.polygon(s, lit, [(sx - w0, y0 - w0 // 2), (sx, y0), (sx, y1), (sx - w1, y1 - w1 // 2)])
+            pygame.draw.polygon(s, dark, [(sx, y0), (sx + w0, y0 - w0 // 2), (sx + w1, y1 - w1 // 2), (sx, y1)])
+        if kind == "obelisk":
+            w = max(2, min(9, round(side * 0.5)))
+            top = max(1, round(w * 0.65))
+            tip = max(3, top * 2)
+            shaft(sy, sy - hh + tip, w, top)
+            pygame.draw.polygon(s, shade(stone, 1.08), [(sx - top, sy - hh + tip - top // 2), (sx, sy - hh + tip), (sx, sy - hh)])
+            pygame.draw.polygon(s, dark, [(sx, sy - hh + tip), (sx + top, sy - hh + tip - top // 2), (sx, sy - hh)])
+        elif kind == "column":
+            w = max(2, min(5, round(side * 0.3)))
+            base = max(5, hh // 6)
+            shaft(sy, sy - base, w + 3, w + 3)
+            pygame.draw.polygon(s, shade(stone, 1.06), [(sx, sy - base), (sx + w + 3, sy - base - (w + 3) // 2),
+                                                        (sx, sy - base - w - 3), (sx - w - 3, sy - base - (w + 3) // 2)])
+            for x in range(-w, w + 1):                       # round: shaded across
+                s.fill(shade(stone, 1.0 - 0.32 * (x + w) / (2 * w)), (sx + x, sy - hh + 5, 1, hh - base - 5 - w // 2))
+            s.fill(shade(stone, 1.05), (sx - w - 1, sy - hh + 4, 2 * w + 3, 2))
+            s.fill((86, 120, 104), (sx - 1, sy - hh - 1, 2, 5))
+        else:
+            shaft(sy, sy - 4, 3, 3)
+            pygame.draw.polygon(s, shade(stone, 1.06), [(sx, sy - 4), (sx + 3, sy - 5), (sx, sy - 7), (sx - 3, sy - 5)])
+            s.fill((74, 100, 88), (sx - 1, sy - 10, 2, 5))
+            s.fill((92, 120, 106), (sx - 1, sy - 11, 1, 5))
+
+    def rotunda(self, s, b):
+        """A round building with a colonnade and one big dome."""
+        gx, gy, r, share, _h = b["rotunda"]
+        sx, sy = (int(v) for v in self.p(gx, gy))
+        k = 2 ** 0.5
+        stone, h = b["walls"], int(b["px"] * 0.55)
+
+        def disc(z, f, col):
+            w, d = int(r * f * HW * k), int(r * f * HH * k)
+            pygame.draw.ellipse(s, col, (sx - w, sy - z - d, 2 * w, 2 * d))
+            return w, d
+        for i in range(3):                                   # steps
+            disc(i, 1.12 - 0.04 * i, shade(stone, 0.86 + 0.07 * i))
+        w, d = int(r * 0.92 * HW * k), int(r * 0.92 * HH * k)
+        for x in range(-w, w):
+            foot = d * math.sqrt(max(0.0, 1 - (x / w) ** 2))
+            col = shade(stone, 1.0 - 0.3 * (x + w) / (2 * w))
+            gap = int(math.asin(x / w) * w) % 5 >= 3         # columns closer together round the side
+            s.fill(col, (sx + x, int(sy + foot) - h - 2, 1, h))
+            if gap:
+                s.fill(shade(col, 0.55), (sx + x, int(sy + foot) - h + 3, 1, h - 6))
+        disc(h + 2, 0.96, shade(stone, 1.04))
+        w = int(r * share * HW * k)
+        drum = 4
+        for z in range(drum):
+            disc(h + 2 + z, share, shade(stone, 0.82))
+        top = b["roof"]
+        tall = max(6, min(w, int(b["px"] - h)))
+        d = int(r * share * HH * k)
+        for x in range(-w, w):
+            f = math.sqrt(max(0.0, 1 - (x / w) ** 2))
+            y0, y1 = sy - h - 2 - drum - int(tall * f), sy - h - 2 - drum + int(d * f)
+            s.fill(shade(top, 1.08 - 0.34 * (x + w) / (2 * w)), (sx + x, y0, 1, max(1, y1 - y0)))
 
     def snap_tree(self, gx, gy):
         x, y = int(gx), int(gy)
