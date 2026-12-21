@@ -20,6 +20,7 @@ import json
 import math
 import os
 import random
+import re
 import sys
 import time
 import warnings
@@ -42,7 +43,7 @@ import pygame  # noqa: E402
 
 DATA_DIR = os.path.expanduser("~/.local/share/city-scroller/cities")
 CACHE_DIR = os.path.expanduser("~/.cache/city-scroller")
-RENDER_VERSION = 56
+RENDER_VERSION = 57
 
 TW, TH = 32, 16          # tile diamond size in base pixels
 HW, HH = TW // 2, TH // 2
@@ -1392,12 +1393,16 @@ class CityRenderer:
                                 on_road(cxm - nx * w, cym - ny * w, mine) or \
                                 self.is_bridge(int(cxm), int(cym)):
                             continue
-                        o = -w + 0.05
-                        while o < w - 0.02:
+                        # stripes at least two pixels apart on screen, whichever way the
+                        # road runs (else they fill in to a white block)
+                        step = max(0.09, 2 * max(abs(ux - uy) * HW, abs(ux + uy) * HH) / (2 * HW * HH))
+                        n_ = int((2 * w - 0.07) / step)
+                        o = -n_ * step / 2
+                        for _ in range(n_ + 1):
                             a = (jx + ux * b0 + nx * o, jy + uy * b0 + ny * o)
                             b = (jx + ux * (b0 + 0.12) + nx * o, jy + uy * (b0 + 0.12) + ny * o)
                             pygame.draw.line(s, white, self.p(*a), self.p(*b))
-                            o += 0.09
+                            o += step
         self.rail_decks(s)
 
     def rail_decks(self, s):
@@ -3778,6 +3783,10 @@ class City:
                 # snow comes and goes: keep both winter pictures
                 if self.season in ("winter", "snow") and \
                         any(f"-v{RENDER_VERSION}-{w}" in old for w in ("winter", "snow")):
+                    continue
+                # (left alone: pictures from a newer version, being drawn while this one runs)
+                v = re.search(r"-v(\d+)-[a-z]+[^/]*$", old)
+                if v and int(v.group(1)) > RENDER_VERSION:
                     continue
                 try:
                     os.remove(old)
