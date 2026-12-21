@@ -892,6 +892,7 @@ def bake(osm, bbox, lat, climate=None):
             return max(1, int(float(tags.get("layer", "1"))))
         except ValueError:
             return 1
+    rail_tram = []                       # parallel to rail_lines: 1 for trams and light rail
     road_layer, rail_layer = [], []      # parallel to road_lines / rail_lines
 
     # where do visible lines end?  at a tunnel (draw a portal), or nowhere (rail: buffer stop)
@@ -1013,6 +1014,7 @@ def bake(osm, bbox, lat, climate=None):
             if len(pts) > 1:
                 rail_lines.append([[round(a, 2), round(b, 2)] for a, b in pts])
                 rail_layer.append(bridge_layer(tags))
+                rail_tram.append(int(tags.get("railway") in ("tram", "light_rail")))
             for (x, y) in line_tiles(pts):
                 if cov and (grid[y, x] == ROAD or bids[y, x]):
                     covered.add((int(x), int(y)))
@@ -1356,7 +1358,7 @@ def bake(osm, bbox, lat, climate=None):
                 heights[y, x] = int(min(255, round(blist[b]["lv"])))
     return {"tiles": grid, "aux": aux, "heights": heights, "bids": new_bids,
             "buildings": blist, "objects": objects, "ferries": ferries,
-            "roads": road_lines, "road_meta": road_meta, "rails": rail_lines, "paths": path_lines,
+            "roads": road_lines, "road_meta": road_meta, "rails": rail_lines, "rail_tram": rail_tram, "paths": path_lines,
             "road_layer": road_layer, "rail_layer": rail_layer,
             "climate": dict(climate, dry=dry) if climate else None,
             "portals": portals, "covered": sorted(covered), "buffers": buffers, "fields": fields,

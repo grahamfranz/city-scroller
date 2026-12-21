@@ -43,7 +43,7 @@ import pygame  # noqa: E402
 
 DATA_DIR = os.path.expanduser("~/.local/share/city-scroller/cities")
 CACHE_DIR = os.path.expanduser("~/.cache/city-scroller")
-RENDER_VERSION = 58
+RENDER_VERSION = 59
 
 TW, TH = 32, 16          # tile diamond size in base pixels
 HW, HH = TW // 2, TH // 2
@@ -1324,6 +1324,7 @@ class CityRenderer:
                     self.ribbon(s, run, ROAD_W[rc] + 0.12, SIDEWALK)
         for rc, pts in sorted(roads, key=lambda r: r[0]):
             self.ribbon(s, pts, ROAD_W[rc], ASPHALT_HW if rc == 3 else ASPHALT)
+        self.street_tracks(s)
         white = (220, 220, 210)
         for (rc, pts), (ow, lanes) in zip(roads, road_meta):
             if rc == 1:                                    # country lanes: no lines
@@ -1404,6 +1405,29 @@ class CityRenderer:
                             pygame.draw.line(s, white, self.p(*a), self.p(*b))
                             o += step
         self.rail_decks(s)
+
+    def street_tracks(self, s):
+        """Tram rails let into the asphalt, where a line runs along or across a street."""
+        rails = self.data.get("rails") or []
+        layers = self.data.get("rail_layer") or [0] * len(rails)
+        for line, tram, l in zip(rails, self.data.get("rail_tram") or (), layers):
+            if not tram or l:
+                continue
+            for pts in clip_polyline(line, self.n):
+                for a, b in zip(pts, pts[1:]):
+                    L = math.dist(a, b)
+                    if L < 1e-6:
+                        continue
+                    ox, oy = -(b[1] - a[1]) / L * 0.07, (b[0] - a[0]) / L * 0.07
+                    k = max(1, int(L / 0.2 + 0.999))
+                    for j in range(k):
+                        q0 = (a[0] + (b[0] - a[0]) * j / k, a[1] + (b[1] - a[1]) * j / k)
+                        q1 = (a[0] + (b[0] - a[0]) * (j + 1) / k, a[1] + (b[1] - a[1]) * (j + 1) / k)
+                        x, y = (q0[0] + q1[0]) / 2, (q0[1] + q1[1]) / 2
+                        if any(seg_dist(x, y, c, d) < w for c, d, w, _rc in self.seg_index.get((int(x), int(y)), ())):
+                            for e in (-1, 1):
+                                pygame.draw.line(s, (142, 142, 150), self.p(q0[0] + ox * e, q0[1] + oy * e),
+                                                 self.p(q1[0] + ox * e, q1[1] + oy * e))
 
     def rail_decks(self, s):
         """Railway bridges over streets: a low deck with the track on it."""
@@ -3925,6 +3949,14 @@ class City:
                                        for pc in clip_polyline(pts, n)])
         self.rail_graph = build_graph([pc for pts in self.data.get("rails") or []
                                        for pc in clip_polyline(pts, n)])
+        self.tram_edges = set()              # pieces of track that carry trams, not trains
+        idx = {q: i for i, q in enumerate(self.rail_graph[0])}
+        for line, tram in zip(self.data.get("rails") or [], self.data.get("rail_tram") or ()):
+            if tram:
+                for pc in clip_polyline(line, n):
+                    ids = [idx.get((round(q[0], 2), round(q[1], 2))) for q in pc]
+                    for i, j in zip(ids, ids[1:]):
+                        self.tram_edges |= {(i, j), (j, i)}
         self.over = Overpasses(self.data)
         self.left_hand = left_hand_traffic(self.data["lat"], self.data["lon"])
         # graph nodes at tunnel mouths: movers that drive in come out of another one
@@ -5330,6 +5362,18 @@ class GraphTrain(GraphMover):
         self.trail = []
         self.cars = rng.randint(3, 6)
         self.color = rng.choice(((200, 200, 205), (210, 60, 50), (60, 110, 180), (230, 190, 60)))
+        self.tram = (self.a, self.b) in city.tram_edges
+        if self.tram:                    # short, slower, one colour for the whole city
+            self.cars, self.speed = 2, 1.1
+            self.color = ((196, 52, 46), (52, 104, 176), (226, 178, 52), (56, 132, 92))[
+                int(abs(city.data["lat"] * 7 + city.data["lon"] * 3)) % 4]
+
+    def choose(self, cur, prev):
+        nxt = super().choose(cur, prev)
+        if ((cur, nxt) in self.city.tram_edges) != self.tram:      # keep to our own tracks
+            own = [o for o in self.adj[cur] if ((cur, o) in self.city.tram_edges) == self.tram]
+            nxt = next((o for o in own if o != prev), prev)
+        return nxt
 
     def through_tunnel(self):
         # carriages still outside follow the old track into the mouth; the break
