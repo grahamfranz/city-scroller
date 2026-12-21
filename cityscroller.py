@@ -7317,6 +7317,7 @@ def main():
 
     scale = settings.get("scale", 2)                 # pixel size: 1 fine .. 4 chunky
     if not isinstance(scale, int) or isinstance(scale, bool) or not 1 <= scale <= 4:
+        print(f"settings.json: scale {scale!r} ignored (use 1 to 4)", file=sys.stderr)
         scale = 2
     for a in args:
         if a.startswith("--scale="):
@@ -7334,6 +7335,8 @@ def main():
     if screen.get_height() < 600:            # small preview window in the settings dialog
         scale = 1
         Saver.SEEN_FILE = Saver.PREVIEW_SEEN_FILE
+    print(f"window {screen.get_width()}x{screen.get_height()}, scale {scale}, calm {Saver.calm}",
+          file=sys.stderr)
     saver = Saver(screen, scale, city_secs=120, speed=12, remember=True)
     clock = pygame.time.Clock()
     last = time.monotonic()
