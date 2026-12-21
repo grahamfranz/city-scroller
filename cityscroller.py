@@ -43,7 +43,7 @@ import pygame  # noqa: E402
 
 DATA_DIR = os.path.expanduser("~/.local/share/city-scroller/cities")
 CACHE_DIR = os.path.expanduser("~/.cache/city-scroller")
-RENDER_VERSION = 59
+RENDER_VERSION = 60
 
 TW, TH = 32, 16          # tile diamond size in base pixels
 HW, HH = TW // 2, TH // 2
@@ -299,6 +299,8 @@ def junctions(road_lines):
 
 OVER_H = 7            # px a road rises to pass over another road or railway
 OVER_SLOPE = 2.4      # px per tile on the approaches
+RAIL_SLOPE = 1.0      # (railways climb more gently)
+RAIL_W = 0.2          # half width of a raised railway's deck (tiles)
 
 
 def segs_cross(a, b, c, d):
@@ -307,7 +309,7 @@ def segs_cross(a, b, c, d):
 
 
 class Overpasses:
-    """Heights of roads that cross over other roads or railways.
+    """Heights of roads and railways that cross over other roads or railways.
 
     Groups of connected road bridges that cross something lower are lifted; the
     streets leading to them ramp down to the ground.  (Bridges over water are drawn
@@ -317,8 +319,8 @@ class Overpasses:
 
     def __init__(self, data):
         self.prof, self.pieces, self.zn = {}, {}, {}
+        self.rail_prof, self.decks = {}, {}              # the same for raised railways
         self.lift_roads(data)
-        self.rail_bridges(data)
         self.flat_bridges(data)
 
     def flat_bridges(self, data):
@@ -365,81 +367,9 @@ class Overpasses:
         l = self.rail_level.get((a, b), 0)
         return any(l < k and seg_dist(gx, gy, c, d) < w for c, d, w, k in near)
 
-    def rail_bridges(self, data):
-        """Short decks where a railway on a bridge crosses a street on the ground
-        (viaducts over city streets): the track is drawn across the street and cars
-        pass underneath.  spans: [(a, b, track line no.)], span_at: tile -> spans."""
-        n = data["grid"]
-        key = lambda q: (round(q[0], 2), round(q[1], 2))
-        self.spans, self.span_at = [], {}
-        rails, rl = data.get("rails") or [], data.get("rail_layer") or []
-        if not any(rl):
-            return
-        roads, ql = data.get("roads") or [], data.get("road_layer") or [0] * len(data.get("roads") or [])
-        grid = {}
-        for (rc, pts), l in zip(roads, ql):
-            for pc in clip_polyline(pts, n):
-                pc = [key(q) for q in pc]
-                for a, b in zip(pc, pc[1:]):
-                    if (a, b) in self.prof:
-                        continue                 # raised itself
-                    for x in range(int(min(a[0], b[0])), int(max(a[0], b[0])) + 1):
-                        for y in range(int(min(a[1], b[1])), int(max(a[1], b[1])) + 1):
-                            grid.setdefault((x, y), []).append((a, b, rc, l))
-        for i, (pts, l) in enumerate(zip(rails, rl)):
-            if not l:
-                continue
-            for pc in clip_polyline(pts, n):
-                for a, b in zip(pc, pc[1:]):
-                    L = math.hypot(b[0] - a[0], b[1] - a[1])
-                    if L < 1e-6:
-                        continue
-                    u = ((b[0] - a[0]) / L, (b[1] - a[1]) / L)
-                    cuts, seen = [], set()
-                    for x in range(int(min(a[0], b[0])), int(max(a[0], b[0])) + 1):
-                        for y in range(int(min(a[1], b[1])), int(max(a[1], b[1])) + 1):
-                            for c, d, rc, ql_ in grid.get((x, y), ()):
-                                if ql_ >= l or (c, d) in seen:
-                                    continue
-                                seen.add((c, d))
-                                sx, sy = d[0] - c[0], d[1] - c[1]
-                                den = (b[0] - a[0]) * sy - (b[1] - a[1]) * sx
-                                if abs(den) < 1e-9:
-                                    continue
-                                t = ((c[0] - a[0]) * sy - (c[1] - a[1]) * sx) / den
-                                w = ((c[0] - a[0]) * (b[1] - a[1]) - (c[1] - a[1]) * (b[0] - a[0])) / den
-                                if not (0 <= t <= 1 and 0 <= w <= 1):
-                                    continue
-                                sin = abs(u[0] * sy - u[1] * sx) / (math.hypot(sx, sy) or 1)
-                                h = min(1.2, (ROAD_W[rc] + 0.2) / max(0.4, sin))
-                                cuts.append([t * L - h, t * L + h])
-                    cuts.sort()
-                    merged = []
-                    for c0, c1 in cuts:                    # a dual carriageway: one deck
-                        if merged and c0 <= merged[-1][1] + 0.1:
-                            merged[-1][1] = max(merged[-1][1], c1)
-                        else:
-                            merged.append([c0, c1])
-                    for c0, c1 in merged:
-                        q0 = (a[0] + u[0] * c0, a[1] + u[1] * c0)
-                        q1 = (a[0] + u[0] * c1, a[1] + u[1] * c1)
-                        sp = (q0, q1, i)
-                        self.spans.append(sp)
-                        for x in range(int(min(q0[0], q1[0])), int(max(q0[0], q1[0])) + 1):
-                            for y in range(int(min(q0[1], q1[1])), int(max(q0[1], q1[1])) + 1):
-                                self.span_at.setdefault((x, y), []).append(sp)
-
-    SPAN_W = 0.2        # half width of a rail deck (tiles)
-
-    def under_rail(self, gx, gy):
-        """Is a street-level car here hidden under a railway bridge?"""
-        for sp in self.span_at.get((int(gx), int(gy)), ()):
-            if seg_dist(gx, gy, sp[0], sp[1]) < self.SPAN_W + 0.02:
-                return True
-        return False
-
     def lift_roads(self, data):
         import heapq
+        dist2 = lambda x, y, a, b: seg_dist(x, y, a[:2], b[:2])
         n = data["grid"]
         tiles, aux = data["tiles"], data.get("aux")
         key = lambda q: (round(q[0], 2), round(q[1], 2))
@@ -448,21 +378,24 @@ class Overpasses:
         metas = data.get("road_meta") or [[0, 0]] * len(roads)
         rails = data.get("rails") or []
         rlayers = data.get("rail_layer") or [0] * len(rails)
-        if not any(layers):
+        if not any(layers) and not any(rlayers):
             return
         lines = []                                        # (rc, pts, layer, meta)
         for (rc, pts), l, m in zip(roads, layers, metas):
             for pc in clip_polyline(pts, n):
                 lines.append((rc, [key(q) for q in pc], l, m))
+        # railways too, as class 0.  Their points carry a third figure, so that a level
+        # crossing doesn't join the two networks
+        trams = data.get("rail_tram") or [0] * len(rails)
+        for pts, l, tram in zip(rails, rlayers, trams):
+            for pc in clip_polyline(pts, n):
+                lines.append((0, [key(q) + (0,) for q in pc], l, (0, tram)))
+        width = dict(ROAD_W)
+        width[0] = RAIL_W
         segs, grid = [], {}                               # (a, b, half width, layer, line no.)
         for i, (rc, pts, l, _m) in enumerate(lines):
             for a, b in zip(pts, pts[1:]):
-                segs.append((a, b, ROAD_W[rc], l, i))
-        for pts, l in zip(rails, rlayers):
-            for pc in clip_polyline(pts, n):
-                pc = [key(q) for q in pc]
-                for a, b in zip(pc, pc[1:]):
-                    segs.append((a, b, 0.2, l, -1))
+                segs.append((a, b, width[rc], l, i))
 
         def cells(a, b):
             return [(x, y) for x in range(int(min(a[0], b[0])), int(max(a[0], b[0])) + 1)
@@ -472,8 +405,9 @@ class Overpasses:
                 grid.setdefault(c, []).append(k)
         # what does each bridge line cross?
         crossed = {}                                      # line -> [lower segment numbers]
+        beneath = {}                                      # segment -> [how far along it is crossed above]
         for k, (a, b, _w, l, i) in enumerate(segs):
-            if i < 0 or not l:
+            if not l:
                 continue
             seen = set()
             for c in cells(a, b):
@@ -492,6 +426,7 @@ class Overpasses:
                     u = ((c_[0] - a[0]) * ry - (c_[1] - a[1]) * rx) / den
                     if 0 <= t <= 1 and 0 <= u <= 1:
                         crossed.setdefault(i, []).append(j)
+                        beneath.setdefault(j, []).append(u)
         # connected bridge lines rise together
         parent = {i: i for i, ln in enumerate(lines) if ln[2]}
 
@@ -517,22 +452,35 @@ class Overpasses:
         def along(a, b, step=0.3):
             k = max(1, int(math.ceil(math.hypot(b[0] - a[0], b[1] - a[1]) / step)))
             return [(a[0] + (b[0] - a[0]) * j / k, a[1] + (b[1] - a[1]) * j / k) for j in range(k + 1)]
+
+        def on_road_deck(i):
+            """Does this track share a bridge with a road (trams over a river)?"""
+            mids = [((a[0] + b[0]) / 2, (a[1] + b[1]) / 2) for a, b in zip(lines[i][1], lines[i][1][1:])]
+            return sum(any(lines[segs[j][4]][0] and segs[j][3] == lines[i][2] and
+                           dist2(*q, segs[j][0], segs[j][1]) < segs[j][2]
+                           for j in grid.get((int(q[0]), int(q[1])), ())) for q in mids) * 2 >= len(mids)
         level = {}
         for g, members in sorted(groups.items(), key=lambda kv: max(lines[i][2] for i in kv[1])):
             low = [j for i in members for j in crossed.get(i, ())]
-            if not low or any(wet(q) for i in members for a, b in zip(lines[i][1], lines[i][1][1:])
-                              for q in along(a, b)):
+            if not low:
+                continue
+            if lines[g][0] == 0:                          # (a railway can stay up over water)
+                if any(on_road_deck(i) for i in members):
+                    continue
+            elif any(wet(q) for i in members for a, b in zip(lines[i][1], lines[i][1][1:])
+                     for q in along(a, b)):
                 continue
             below = max((level.get(find(segs[j][4]), 0) for j in low
                          if segs[j][4] in parent and find(segs[j][4]) != g), default=0)
-            level[g] = min(2, 1 + below)
+            level[g] = min(2 if lines[g][0] else 3, 1 + below)
         # node heights: full height on the bridges, ramping down along the streets
         adj = {}
         for i, (rc, pts, l, _m) in enumerate(lines):
+            fall = RAIL_SLOPE if rc == 0 and not _m[1] else OVER_SLOPE
             for a, b in zip(pts, pts[1:]):
                 L = math.hypot(b[0] - a[0], b[1] - a[1])
-                adj.setdefault(a, []).append((b, L))
-                adj.setdefault(b, []).append((a, L))
+                adj.setdefault(a, []).append((b, L, fall))
+                adj.setdefault(b, []).append((a, L, fall))
         while True:
             zn, src, heap = {}, {}, []
             for g, lv in level.items():
@@ -548,12 +496,12 @@ class Overpasses:
                 z = -z
                 if z < zn.get(q, 0):
                     continue
-                for o, L in adj.get(q, ()):
-                    reach = min(1.0, z / OVER_SLOPE / (L or 1e-6))
+                for o, L, fall in adj.get(q, ()):
+                    reach = min(1.0, z / fall / (L or 1e-6))
                     e = (q[0] + (o[0] - q[0]) * reach, q[1] + (o[1] - q[1]) * reach)
-                    if any(wet(v) for v in along(q, e)):
+                    if len(q) == 2 and any(wet(v) for v in along(q, e)):
                         bad.add(src[q])        # no room to come down before a water bridge
-                    z2 = z - L * OVER_SLOPE
+                    z2 = z - L * fall
                     if z2 > 0.01 and z2 > zn.get(o, 0):
                         zn[o], src[o] = z2, src[q]
                         heapq.heappush(heap, (-z2, o))
@@ -562,11 +510,45 @@ class Overpasses:
             for g in bad:
                 level.pop(g, None)
         self.zn = zn
+        # an approach has to be down again where the track itself goes under something
+        # or into a tunnel: the greatest height allowed at each point
+        STEEP = 4.0
+        mouths = [m for m in tunnel_mouths(data) if m[4] == "rail"]
+        caps, cap = {}, {}
+        for k, (a, b, _w, l, i) in enumerate(segs):
+            if lines[i][0] or zn.get(a, 0) <= 0 and zn.get(b, 0) <= 0:
+                continue
+            L = math.dist(a[:2], b[:2])
+            lows = [] if l and find(i) in level else [u * L for u in beneath.get(k, ())]
+            for m in mouths:
+                if dist2(m[0], m[1], a, b) < 0.3:
+                    lows.append(max(0.0, min(L, ((m[0] - a[0]) * (b[0] - a[0]) + (m[1] - a[1]) * (b[1] - a[1])) / (L or 1))))
+            if lows:
+                caps[(a, b)] = lows
+                cap[a] = min(cap.get(a, 99), STEEP * min(lows))
+                cap[b] = min(cap.get(b, 99), STEEP * (L - max(lows)))
+        heap = [(z, q) for q, z in cap.items()]
+        heapq.heapify(heap)
+        while heap:
+            z, q = heapq.heappop(heap)
+            if z > cap[q]:
+                continue
+            for o, L, _fall in adj.get(q, ()):
+                if z + STEEP * L < min(cap.get(o, 99), 3 * OVER_H):
+                    cap[o] = z + STEEP * L
+                    heapq.heappush(heap, (cap[o], o))
         # edge directions at shared points, so neighbouring pieces join without gaps
-        dirs = {}
+        dirs, style = {}, {}
         for i, (rc, pts, l, (ow, lanes)) in enumerate(lines):
             lifted = l and find(i) in level
             top = level[find(i)] * OVER_H if lifted else 0
+            fall = RAIL_SLOPE if rc == 0 and not lanes else OVER_SLOPE
+            if rc == 0 and lifted:
+                g = find(i)
+                if g not in style:         # over streets for much of its way: a steel frame
+                    pts_ = [q for m in groups[g] for a, b in zip(lines[m][1], lines[m][1][1:]) for q in along(a, b, 0.5)]
+                    over = sum(tiles[min(n - 1, int(q[1]))][min(n - 1, int(q[0]))] in (ROAD, HIGHWAY) for q in pts_)
+                    style[g] = over > 0.35 * len(pts_)
             dist = 0.0
             for a, b in zip(pts, pts[1:]):
                 L = math.hypot(b[0] - a[0], b[1] - a[1])
@@ -578,11 +560,18 @@ class Overpasses:
                 prof = []
                 for j in range(k + 1):
                     t = j / k
-                    z = top if lifted else max(0.0, za - t * L * OVER_SLOPE, zb - (1 - t) * L * OVER_SLOPE)
+                    z = top if lifted else max(0.0, za - t * L * fall, zb - (1 - t) * L * fall)
+                    if rc == 0:
+                        z = min([z, cap.get(a, 99) + STEEP * t * L, cap.get(b, 99) + STEEP * (1 - t) * L] +
+                                [STEEP * abs(t * L - v) for v in caps.get((a, b), ())])
                     prof.append((t, z))
-                self.prof[(a, b)] = prof
-                self.prof[(b, a)] = [(1 - t, z) for t, z in reversed(prof)]
+                into = self.prof if rc else self.rail_prof
+                into[(a[:2], b[:2])] = prof
+                into[(b[:2], a[:2])] = [(1 - t, z) for t, z in reversed(prof)]
                 low = [segs[j] for j in crossed.get(i, ())] if lifted else []
+                if rc == 0 and not lifted:          # an embankment, open where a street goes through
+                    low = [segs[j] for j in {j for c in cells(a, b) for j in grid[c]}
+                           if lines[segs[j][4]][0] and segs_cross(a, b, segs[j][0], segs[j][1])]
                 d = ((b[0] - a[0]) / L, (b[1] - a[1]) / L)
                 for (t0, z0), (t1, z1) in zip(prof, prof[1:]):
                     if z0 <= 0 and z1 <= 0:
@@ -592,15 +581,17 @@ class Overpasses:
                     mid = ((q0[0] + q1[0]) / 2, (q0[1] + q1[1]) / 2)
                     piece = {"a": q0, "b": q1, "za": z0, "zb": z1, "rc": rc, "d": d,
                              "dist": dist + t0 * L, "ow": ow, "lanes": lanes, "top": top, "line": i,
-                             "span": any(seg_dist(mid[0], mid[1], s_[0], s_[1]) < s_[2] + 0.3 for s_ in low)}
+                             "span": any(dist2(mid[0], mid[1], s_[0], s_[1]) < s_[2] + 0.3 for s_ in low)}
+                    if rc == 0:
+                        piece["steel"] = lifted and style[find(i)]
                     for e in (q0, q1):
-                        dirs.setdefault(key(e), []).append(d)
-                    self.pieces.setdefault((int(mid[0]), int(mid[1])), []).append(piece)
+                        dirs.setdefault((key(e), rc > 0), []).append(d)
+                    (self.pieces if rc else self.decks).setdefault((int(mid[0]), int(mid[1])), []).append(piece)
                 dist += L
-        for ps in self.pieces.values():
+        for ps in (*self.pieces.values(), *self.decks.values()):
             for pc in ps:
                 for e, nm in (("a", "na"), ("b", "nb")):
-                    ds = dirs[key(pc[e])]
+                    ds = dirs[(key(pc[e]), pc["rc"] > 0)]
                     d = pc["d"]
                     sx = sum(v[0] if v[0] * d[0] + v[1] * d[1] > 0 else -v[0] for v in ds)
                     sy = sum(v[1] if v[0] * d[0] + v[1] * d[1] > 0 else -v[1] for v in ds)
@@ -610,9 +601,9 @@ class Overpasses:
                     pc[nm] = (-m[1] / c, m[0] / c)          # mitred sideways direction
             ps.sort(key=lambda pc: (max(pc["za"], pc["zb"]), pc["a"][0] + pc["a"][1]))
 
-    def z(self, a, b, f):
+    def z(self, a, b, f, rail=False):
         """Height at fraction f of the way from a to b (0 when on the ground)."""
-        prof = self.prof.get((a, b))
+        prof = (self.rail_prof if rail else self.prof).get((a, b))
         if not prof:
             return 0.0
         i = min(len(prof) - 2, max(0, int(f * (len(prof) - 1))))
@@ -621,15 +612,15 @@ class Overpasses:
 
     def hides(self, gx, gy, z):
         """Is something at height z here covered by a higher deck (on screen)?"""
-        if not self.pieces:
+        if not self.pieces and not self.decks:
             return False
         for x in (int(gx), int(gx) + 1, int(gx) - 1):
             for y in (int(gy), int(gy) + 1, int(gy) - 1):
-                for pc in self.pieces.get((x, y), ()):
+                for pc in (*self.pieces.get((x, y), ()), *self.decks.get((x, y), ())):
                     zt = max(pc["za"], pc["zb"])
                     if zt < z + 4:
                         continue
-                    w = ROAD_W[pc["rc"]] + 0.12
+                    w = ROAD_W[pc["rc"]] + 0.12 if pc["rc"] else RAIL_W + 0.02
                     # a deck h px up covers ground up to h/16 tile further back
                     for k in (0.0, 0.5, 1.0):
                         o = (zt - z) / 16 * k
@@ -1085,31 +1076,35 @@ class CityRenderer:
                                      p(x0 + ux * en + ox, y0 + uy * en + oy, z))
             dist += L
 
+    @staticmethod
+    def on_ground(pts, profs):
+        """The stretches of a line that aren't raised."""
+        key = lambda q: (round(q[0], 2), round(q[1], 2))
+        runs, cur = [], [pts[0]]
+        for a, b in zip(pts, pts[1:]):
+            prof = profs.get((key(a), key(b)))
+            if not prof:
+                cur.append(b)
+                continue
+            at = lambda t: (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t)
+            for (t0, z0), (t1, z1) in zip(prof, prof[1:]):
+                if z0 > 0 or z1 > 0:
+                    runs.append(cur)
+                    cur = [b if t1 >= 1 else at(t1)]
+                else:
+                    cur.append(b if t1 >= 1 else at(t1))
+        runs.append(cur)
+        return [r for r in runs if len(r) > 1]
+
     def flat_roads(self):
         """Road lines (and their meta) without the stretches raised on overpasses."""
         if not self.over.prof:
             return self.road_lines, self.road_meta
-        key = lambda q: (round(q[0], 2), round(q[1], 2))
         roads, meta = [], []
         for (rc, pts), m in zip(self.road_lines, self.road_meta):
-            runs, cur = [], [pts[0]]
-            for a, b in zip(pts, pts[1:]):
-                prof = self.over.prof.get((key(a), key(b)))
-                if not prof:
-                    cur.append(b)
-                    continue
-                at = lambda t: (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t)
-                for (t0, z0), (t1, z1) in zip(prof, prof[1:]):
-                    if z0 > 0 or z1 > 0:
-                        runs.append(cur)
-                        cur = [b if t1 >= 1 else at(t1)]
-                    else:
-                        cur.append(b if t1 >= 1 else at(t1))
-            runs.append(cur)
-            for r in runs:
-                if len(r) > 1:
-                    roads.append((rc, r))
-                    meta.append(m)
+            for r in self.on_ground(pts, self.over.prof):
+                roads.append((rc, r))
+                meta.append(m)
         return roads, meta
 
     def overpass(self, s, x, y):
@@ -1311,9 +1306,10 @@ class CityRenderer:
         roads, road_meta = self.flat_roads()
         up = self.over.zn
         # rail beds first (roads cross over them)
-        for pts in self.rail_lines:
+        rails = [r for pts in self.rail_lines for r in self.on_ground(pts, self.over.rail_prof)]
+        for pts in rails:
             self.ribbon(s, pts, 0.2, GRAVEL)
-        for pts in self.rail_lines:
+        for pts in rails:
             self.ties(s, pts)
             for off in (-0.07, 0.07):
                 self.dashes(s, pts, off, 1, 1, (190, 190, 196), 0)
@@ -1404,7 +1400,6 @@ class CityRenderer:
                             b = (jx + ux * (b0 + 0.12) + nx * o, jy + uy * (b0 + 0.12) + ny * o)
                             pygame.draw.line(s, white, self.p(*a), self.p(*b))
                             o += step
-        self.rail_decks(s)
 
     def street_tracks(self, s):
         """Tram rails let into the asphalt, where a line runs along or across a street."""
@@ -1429,25 +1424,90 @@ class CityRenderer:
                                 pygame.draw.line(s, (142, 142, 150), self.p(q0[0] + ox * e, q0[1] + oy * e),
                                                  self.p(q1[0] + ox * e, q1[1] + oy * e))
 
-    def rail_decks(self, s):
-        """Railway bridges over streets: a low deck with the track on it."""
-        p, w, z = self.p, Overpasses.SPAN_W, 3
-        for a, b, _i in self.over.spans:
-            L = math.hypot(b[0] - a[0], b[1] - a[1])
-            ux, uy = (b[0] - a[0]) / L, (b[1] - a[1]) / L
-            nx, ny = -uy, ux
+    def deck_shadows(self, s):
+        """The street in the shade of a raised railway."""
+        if not self.over.decks:
+            return
+        dark = pygame.Surface(s.get_size())
+        dark.fill((255, 255, 255))
+        for (x, y), pcs in self.over.decks.items():
+            if self.t[y][x] == WATER or self.is_bridge(x, y):
+                continue
+            for pc in pcs:
+                if max(pc["za"], pc["zb"]) >= 4:
+                    pygame.draw.polygon(dark, (168, 168, 184), [
+                        self.p(q[0] + nv[0] * w + 0.1, q[1] + nv[1] * w + 0.1)
+                        for q, nv, w in ((pc["a"], pc["na"], 0.24), (pc["b"], pc["nb"], 0.24),
+                                         (pc["b"], pc["nb"], -0.24), (pc["a"], pc["na"], -0.24))])
+        s.blit(dark, (0, 0), special_flags=pygame.BLEND_MULT)
 
-            def at(q, off, h):
-                return p(q[0] + nx * off, q[1] + ny * off, h)
-            sd = 1 if nx + ny > 0 else -1                      # the side turned to the viewer
-            col = (104, 98, 92) if sd * nx > sd * ny else (124, 118, 110)
-            pygame.draw.polygon(s, col, [at(a, sd * w, z), at(b, sd * w, z), at(b, sd * w, 0), at(a, sd * w, 0)])
-            pygame.draw.polygon(s, (112, 104, 96), [at(a, w, z), at(b, w, z), at(b, -w, z), at(a, -w, z)])
-            self.ties(s, [a, b], z)
+    def viaduct(self, s, x, y):
+        """Raised railway in this tile: on steel legs along a street, else a brick
+        wall with arches, open where a street goes through."""
+        p = self.p
+        steel, brick = (92, 88, 86), (150, 108, 84)
+        around = [o for dx in (-1, 0, 1) for dy in (-1, 0, 1) for o in self.over.decks.get((x + dx, y + dy), ())]
+
+        def edge(pc, end, off, dz=0.0):
+            q, nv, z = (pc["a"], pc["na"], pc["za"]) if end == 0 else (pc["b"], pc["nb"], pc["zb"])
+            return p(q[0] + nv[0] * off, q[1] + nv[1] * off, max(0.0, z + dz))
+
+        def inner(pc, q):              # beside or under another track of the same viaduct
+            return any(o["line"] != pc["line"] and abs(max(o["za"], o["zb"]) - max(pc["za"], pc["zb"])) < 2 and
+                       seg_dist(q[0], q[1], o["a"], o["b"]) < RAIL_W - 0.02 for o in around)
+
+        def tracks(pc):
+            a, b = pc["a"], pc["b"]
+            m = [(a[i] + b[i]) / 2 for i in (0, 1)]
+            z = (pc["za"] + pc["zb"]) / 2
+            nx, ny = -pc["d"][1] * 0.13, pc["d"][0] * 0.13
+            pygame.draw.line(s, (96, 70, 48), p(m[0] + nx, m[1] + ny, z), p(m[0] - nx, m[1] - ny, z), 2)
             for off in (-0.07, 0.07):
-                pygame.draw.line(s, (190, 190, 196), at(a, off, z), at(b, off, z))
-            for off in (-w, w):
-                pygame.draw.line(s, (150, 144, 136), at(a, off, z + 1), at(b, off, z + 1))
+                pygame.draw.line(s, (190, 190, 196), edge(pc, 0, off), edge(pc, 1, off))
+        for top in sorted({pc["top"] for pc in self.over.decks[(x, y)]}):
+            lot = [pc for pc in self.over.decks[(x, y)] if pc["top"] == top]
+            for pc in lot:
+                (dx, dy), w = pc["d"], RAIL_W
+                sd = 1 if dx - dy > 0 else -1                  # the side turned to the viewer
+                light = 0.8 if -dy * sd > dx * sd else 1.0
+                m = [(pc["a"][i] + pc["b"][i]) / 2 for i in (0, 1)]
+                z = (pc["za"] + pc["zb"]) / 2
+                step = int(pc["dist"] / 0.2 + 0.5)
+                if pc["steel"] or pc["span"]:
+                    if pc["steel"] and step % 4 == 0 and z >= 5:
+                        for side in (-sd, sd):                 # a pair of legs, clear of cross traffic
+                            q = (m[0] - dy * w * side, m[1] + dx * w * side)
+                            if inner(pc, q) or any(
+                                    seg_dist(q[0], q[1], c, d) < rw + 0.02 and
+                                    abs((d[0] - c[0]) * dx + (d[1] - c[1]) * dy) < 0.85 * math.dist(c, d)
+                                    for c, d, rw, _rc in self.seg_index.get((int(q[0]), int(q[1])), ())):
+                                continue
+                            foot = WATER_Z if self.tile(int(q[0]), int(q[1])) == WATER else 0
+                            pygame.draw.line(s, shade(steel, 0.8), p(*q, foot), p(*q, z - 2))
+                    pygame.draw.polygon(s, shade(steel, light), [
+                        edge(pc, 0, sd * w), edge(pc, 1, sd * w), edge(pc, 1, sd * w, -2), edge(pc, 0, sd * w, -2)])
+                else:
+                    pygame.draw.polygon(s, shade(brick, light), [
+                        edge(pc, 0, sd * w), edge(pc, 1, sd * w), edge(pc, 1, sd * w, -99), edge(pc, 0, sd * w, -99)])
+                    if z >= 5 and step % 3:                    # arches
+                        pygame.draw.polygon(s, shade(brick, 0.42), [
+                            edge(pc, 0, sd * w, -3), edge(pc, 1, sd * w, -3), edge(pc, 1, sd * w, -99), edge(pc, 0, sd * w, -99)])
+            for pc in lot:
+                pygame.draw.polygon(s, (112, 104, 96), [edge(pc, 0, RAIL_W), edge(pc, 1, RAIL_W),
+                                                       edge(pc, 1, -RAIL_W), edge(pc, 0, -RAIL_W)])
+            # (this tile's deck may have run over the next track, drawn with an earlier tile)
+            for dx, dy in ((-1, -1), (0, -1), (-1, 0), (1, -1), (-1, 1)):
+                for o in self.over.decks.get((x + dx, y + dy), ()):
+                    if o["top"] == top and self.t[y + dy][x + dx] not in BUILDING and any(
+                            math.dist(o["a"], pc["a"]) < 2 * RAIL_W + 0.1 for pc in lot):
+                        tracks(o)
+            for pc in lot:
+                tracks(pc)
+            for pc in lot:
+                for off in (-RAIL_W, RAIL_W):
+                    q = ((pc["a"][0] + pc["b"][0]) / 2 - pc["d"][1] * off, (pc["a"][1] + pc["b"][1]) / 2 + pc["d"][0] * off)
+                    if not inner(pc, q):
+                        pygame.draw.line(s, (150, 144, 136), edge(pc, 0, off, 1), edge(pc, 1, off, 1))
 
     def markings(self, s, rc, pts, oneway, lanes, trim, z=0):
         """Lane markings.  One-way carriageways: white lane dividers only.
@@ -2060,7 +2120,9 @@ class CityRenderer:
         roads = [(rc, pc, self.seg_meta.get((tuple(a), tuple(b)), (0, 0)))
                  for a, b, w, rc in self.seg_index.get((x, y), ())
                  for pc in clip_box([a, b], *box)]
-        rails = [pc for a, b in self.rail_index.get((x, y), ()) for pc in clip_box([a, b], *box)]
+        key = lambda q: (round(q[0], 2), round(q[1], 2))
+        rails = [pc for a, b in self.rail_index.get((x, y), ()) if (key(a), key(b)) not in self.over.rail_prof
+                 for pc in clip_box([a, b], *box)]
         if not roads and not rails:
             return
         deck = (120, 116, 110)
@@ -3540,8 +3602,8 @@ class CityRenderer:
                         gx, gy = cx - uy * off * sd, cy + ux * off * sd
                         # (the arm reaches towards the road, as seen on screen)
                         if not self.over.hides(gx, gy, z) and \
-                                not any(seg_dist(gx, gy, sp[0], sp[1]) < 0.45 for dx in (-1, 0, 1) for dy in (-1, 0, 1)
-                                        for sp in self.over.span_at.get((int(gx) + dx, int(gy) + dy), ())) and \
+                                not any(seg_dist(gx, gy, o["a"], o["b"]) < 0.45 for dx in (-1, 0, 1) for dy in (-1, 0, 1)
+                                        for o in self.over.decks.get((int(gx) + dx, int(gy) + dy), ())) and \
                                 post(gx, gy, z, 1 if (ux + uy) * sd > 0 else -1, rc - 1):
                             break
                     side = -side
@@ -3667,6 +3729,7 @@ class CityRenderer:
             self.restore_bridges(s)
             self.portal_ramps(s)
         self.season_ground(s)
+        self.deck_shadows(s)
 
         # objects per tile
         per_tile = {}
@@ -3724,10 +3787,22 @@ class CityRenderer:
             for x in range(max(0, d - n + 1), min(n, d + 1)):
                 y = d - x
                 t = self.t[y][x]
-                if (x, y) in self.over.pieces:
+                rail = self.over.decks.get((x, y))
+                road = self.over.pieces.get((x, y))
+                first = rail and road and max(q["top"] for q in rail) < max(q["top"] for q in road)
+                if first:
+                    self.viaduct(s, x, y)
+                if road:
                     self.overpass(s, x, y)
                 if self.is_bridge(x, y):
                     self.stamp_tile(s, depth, x, y, BRIDGE_Z + 4, lambda tmp: self.bridge(tmp, x, y))
+                if rail and not first:
+                    if t == WATER or self.is_bridge(x, y):        # boats go beneath
+                        self.stamp_tile(s, depth, x, y, 20, lambda tmp: self.viaduct(tmp, x, y))
+                    else:
+                        self.viaduct(s, x, y)
+                if self.is_bridge(x, y):
+                    pass
                 elif t in BUILDING:
                     b = info[comp[y][x]]
                     extra = 50 if b["kind"] in ("church", "mosque") else 26
@@ -5338,11 +5413,10 @@ class GraphMover:
                     d, ramp = far, self.city.cutting.get((k, m), self.RAMP)
         self.shade = 0.0 if d >= ramp else ((ramp - d) / ramp) ** 1.3 * 0.9
         over = self.city.over
-        up = over.z((ax, ay), (bx, by), f) if self.net_kind == "road" else 0.0
+        up = over.z((ax, ay), (bx, by), f, self.net_kind == "rail")
         z += up
         self.hidden = d < self.HIDE * ramp or (self.city.under_cover(gx, gy) if self.net_kind == "rail" else self.city.under_building(gx, gy)) or \
-            over.hides(gx, gy, up) or (self.net_kind == "rail" and over.under_flat(gx, gy, (ax, ay), (bx, by))) or \
-            (self.net_kind == "road" and up <= 0 and over.under_rail(gx, gy))
+            over.hides(gx, gy, up) or (self.net_kind == "rail" and over.under_flat(gx, gy, (ax, ay), (bx, by)))
         return self.city.proj(gx, gy, z), (dx, dy)
 
     hidden = False
