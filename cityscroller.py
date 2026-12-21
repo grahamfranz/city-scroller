@@ -42,7 +42,7 @@ import pygame  # noqa: E402
 
 DATA_DIR = os.path.expanduser("~/.local/share/city-scroller/cities")
 CACHE_DIR = os.path.expanduser("~/.cache/city-scroller")
-RENDER_VERSION = 55
+RENDER_VERSION = 56
 
 TW, TH = 32, 16          # tile diamond size in base pixels
 HW, HH = TW // 2, TH // 2
@@ -178,6 +178,110 @@ def seg_dist(x, y, a, b):
     L2 = dx * dx + dy * dy
     t = 0 if L2 < 1e-12 else max(0.0, min(1.0, ((x - ax) * dx + (y - ay) * dy) / L2))
     return math.hypot(x - ax - dx * t, y - ay - dy * t)
+
+
+def tunnel_mouths(data):
+    """The tunnel mouths, side-by-side ones (parallel tracks, twin road tubes) merged
+    into one wide portal: [ex, ey, dx, dy, kind, rc, half width, length of the cutting,
+    the ends of the lines that go in].  Road cuttings are kept clear of the surface
+    lanes beside them and of junctions, so that no other traffic drives over them."""
+    if "_mouths" in data:
+        return data["_mouths"]
+    key = lambda q: (round(q[0], 2), round(q[1], 2))
+    recs = data.get("portals", ())
+    ends = {key(r) for r in recs if r[4] == "road"}
+    roads = data.get("roads") or []
+    layers = data.get("road_layer") or [0] * len(roads)
+    links = {}
+    for _rc, pts in roads:
+        for a, b in zip(pts, pts[1:]):
+            links.setdefault(key(a), []).append(key(b))
+            links.setdefault(key(b), []).append(key(a))
+    way_in, spots = {}, {}
+    for e in ends:                       # each way in, back to where it leaves other streets
+        path, prev, at, far = [e], None, e, 0.0
+        while far < 1.4:
+            on = [q for q in links.get(at, ()) if q != prev]
+            if len(on) != 1:
+                break
+            prev, at = at, on[0]
+            far += math.dist(prev, at)
+            path.append(at)
+        way_in[e] = (far, set(zip(path, path[1:])) | set(zip(path[1:], path)))
+    own = set().union(*(w[1] for w in way_in.values())) if way_in else set()
+    near = {(int(e[0]) + i, int(e[1]) + j) for e in ends for i in range(-3, 4) for j in range(-3, 4)}
+    for (_rc, pts), l in zip(roads, layers):
+        if l:
+            continue                     # on a bridge above
+        for a, b in zip(pts, pts[1:]):
+            if (key(a), key(b)) in own:
+                continue
+            m = max(1, int(math.dist(a, b) / 0.1))
+            for j in range(m + 1):
+                x, y = a[0] + (b[0] - a[0]) * j / m, a[1] + (b[1] - a[1]) * j / m
+                if (int(x), int(y)) in near:
+                    spots.setdefault((int(x), int(y)), []).append((x, y))
+
+    def others(ex, ey, dx, dy, length, side):
+        """Surface traffic round a mouth, as (along, across)."""
+        out = []
+        for tx in range(int(ex) - 2, int(ex) + 3):
+            for ty in range(int(ey) - 2, int(ey) + 3):
+                for x, y in spots.get((tx, ty), ()):
+                    al, ac = (x - ex) * dx + (y - ey) * dy, -(x - ex) * dy + (y - ey) * dx
+                    if -length < al < 0.15 and abs(ac) < side:
+                        out.append((al, ac))
+        return out
+    CORE, CAR = 0.2, 0.16                # least half width; half a car and its sway
+    groups = []
+    for rec in recs:
+        ex, ey, dx, dy, k, rc = rec
+        road = k == "road"
+        w = (ROAD_W[rc] + 0.05) if road else 0.2
+        L = 1.3
+        if road:
+            L = max(0.5, min(L, way_in[key(rec)][0]))
+            for al, ac in others(ex, ey, dx, dy, L, CORE + CAR):
+                if al < -0.5:
+                    L = min(L, -al)
+        for g in groups:
+            if g["k"] != k or g["dx"] * dx + g["dy"] * dy < 0.85:
+                continue
+            cx, cy = g["sx"] / g["n"], g["sy"] / g["n"]
+            along = (ex - cx) * dx + (ey - cy) * dy
+            across = -(ex - cx) * dy + (ey - cy) * dx
+            if abs(along) >= 0.8 or abs(across) >= g["hw"] + w + 0.5:
+                continue
+            lo, hi = min(0, across), max(0, across)
+            if road and any(lo < ac < hi for _al, ac in others(cx, cy, dx, dy, 0.8, 3)):
+                continue                 # a surface lane runs between the two
+            g["pts"].append((ex, ey, w))
+            g["sx"] += ex; g["sy"] += ey; g["n"] += 1
+            g["rc"] = max(g["rc"], rc)
+            g["L"] = min(g["L"], L)
+            cx, cy = g["sx"] / g["n"], g["sy"] / g["n"]
+            g["hw"] = max(abs(-(px - cx) * g["dy"] + (py - cy) * g["dx"]) + pw for px, py, pw in g["pts"])
+            break
+        else:
+            groups.append({"k": k, "dx": dx, "dy": dy, "rc": rc, "pts": [(ex, ey, w)],
+                           "sx": ex, "sy": ey, "n": 1, "hw": w, "L": L})
+    out = []
+    for g in groups:
+        ex, ey, dx, dy, hw = g["sx"] / g["n"], g["sy"] / g["n"], g["dx"], g["dy"], g["hw"]
+        if g["k"] == "road":
+            acs = [-(px - ex) * dy + (py - ey) * dx for px, py, _w in g["pts"]]
+            lo, hi = min(acs) - CORE, max(acs) + CORE       # what the tunnel lanes need
+            left, right = -hw, hw
+            for _al, ac in others(ex, ey, dx, dy, g["L"], hw + CAR):
+                if ac > (lo + hi) / 2:
+                    right = max(hi, min(right, ac - CAR))
+                else:
+                    left = min(lo, max(left, ac + CAR))
+            mid = (left + right) / 2
+            ex, ey, hw = ex - dy * mid, ey + dx * mid, (right - left) / 2
+        out.append([ex, ey, dx, dy, g["k"], g["rc"], hw, g["L"], [key(q) for q in g["pts"]]])
+    data["_mouths"] = out
+    return out
 
 
 def junctions(road_lines):
@@ -3094,34 +3198,8 @@ class CityRenderer:
         return A, B
 
     def portal_groups(self):
-        """Merge side-by-side tunnel mouths (parallel tracks, twin road tubes)
-        into one wide portal: [ex, ey, dx, dy, kind, rc, half_width]."""
-        if getattr(self, "_pgroups", None) is not None:
-            return self._pgroups
-        groups = []
-        for rec in self.data.get("portals", ()):
-            ex, ey, dx, dy, k, rc = rec
-            w = (ROAD_W[rc] + 0.05) if k == "road" else 0.2
-            for g in groups:
-                if g["k"] != k or g["dx"] * dx + g["dy"] * dy < 0.85:
-                    continue
-                cx, cy = g["sx"] / g["n"], g["sy"] / g["n"]
-                along = (ex - cx) * dx + (ey - cy) * dy
-                across = abs(-(ex - cx) * dy + (ey - cy) * dx)
-                if abs(along) < 0.8 and across < g["hw"] + w + 0.5:
-                    g["pts"].append((ex, ey, w))
-                    g["sx"] += ex; g["sy"] += ey; g["n"] += 1
-                    g["rc"] = max(g["rc"], rc)
-                    cx, cy = g["sx"] / g["n"], g["sy"] / g["n"]
-                    g["hw"] = max(abs(-(px - cx) * g["dy"] + (py - cy) * g["dx"]) + pw
-                                  for px, py, pw in g["pts"])
-                    break
-            else:
-                groups.append({"k": k, "dx": dx, "dy": dy, "rc": rc, "pts": [(ex, ey, w)],
-                               "sx": ex, "sy": ey, "n": 1, "hw": w})
-        self._pgroups = [[g["sx"] / g["n"], g["sy"] / g["n"], g["dx"], g["dy"], g["k"], g["rc"], g["hw"]]
-                         for g in groups]
-        return self._pgroups
+        """Tunnel mouths as drawn: see tunnel_mouths."""
+        return [g[:8] for g in tunnel_mouths(self.data)]
 
     def draw_portal(self, s, depth, kind, rec):
         """Tunnel mouth: a cutting (low parapets, the way dropping into the dark,
@@ -3139,7 +3217,7 @@ class CityRenderer:
 
         hw = rec[6]
         nx, ny = -dy, dx
-        L = 1.3                       # length of the cutting
+        L = rec[7]                    # length of the cutting
         conc, conc_d, lip = (150, 146, 138), (120, 116, 110), (184, 180, 172)
 
         def draw(tmp):
@@ -3177,11 +3255,11 @@ class CityRenderer:
         """The road/track darkens as it dips into each tunnel mouth."""
         p = self.p
         dark = (16, 16, 20)
-        for ex, ey, dx, dy, k, rc, hw in self.portal_groups():
+        for ex, ey, dx, dy, k, rc, hw, L in self.portal_groups():
             base = (ASPHALT_HW if rc == 3 else ASPHALT) if k == "road" else GRAVEL
             nx, ny = -dy, dx
             for i in range(8):
-                a0, a1 = 1.3 - i * 0.16, 1.3 - (i + 1) * 0.16
+                a0, a1 = L * (1 - i * 0.123), L * (1 - (i + 1) * 0.123)
                 c = mix(base, dark, ((i + 1) / 8) ** 1.3)
                 q = [(ex - dx * a0 + nx * hw, ey - dy * a0 + ny * hw),
                      (ex - dx * a0 - nx * hw, ey - dy * a0 - ny * hw),
@@ -3835,6 +3913,25 @@ class City:
                 if rec[4] == k and i is not None and len(graph[1][i]) == 1:
                     found.append(i)
             self.portal_nodes[k] = found
+        # how long the cutting at each is
+        self.cutting = {}
+        for g in tunnel_mouths(self.data):
+            idx = {q: i for i, q in enumerate((self.road_graph if g[4] == "road" else self.rail_graph)[0])}
+            for q in g[8]:
+                if q in idx:
+                    self.cutting[(g[4], idx[q])] = g[7]
+        # the unbranched way in to each: directed piece of road -> (tiles left after it, mouth)
+        self.way_to = {}
+        for k, (nodes, adj) in (("road", self.road_graph), ("rail", self.rail_graph)):
+            for m in self.portal_nodes[k]:
+                prev, at, far = None, m, 0.0
+                while far < 1.5:
+                    on = [q for q in adj[at] if q != prev]
+                    if len(on) != 1:
+                        break
+                    self.way_to[(k, on[0], at)] = (far, m)
+                    far += math.dist(nodes[at], nodes[on[0]])
+                    prev, at = at, on[0]
         # each mouth leads to the one ahead that faces it (nearest, least sideways)
         self.portal_exit = {}
         for k, graph in (("road", self.road_graph), ("rail", self.rail_graph)):
@@ -5140,26 +5237,34 @@ class GraphMover:
         self.g = (gx, gy)
         z = 0          # (decks over water are at street level; overpasses add height below)
         # near a tunnel mouth: into the shade of the cutting, then gone before the
-        # mouth itself (measured along the way, round a bend too)
-        d = 9.0
+        # mouth itself (measured along the way, round a bend too).  Only for those that
+        # really go in or come out, not others turning off just before it
+        d, ramp = 9.0, self.RAMP
         if self.portal_set:
-            ps = self.portal_set
-            if self.b in ps:
-                d = L - self.t
-            if self.a in ps:
-                d = min(d, self.t)
-            if d > self.RAMP:
-                for o in self.adj[self.b]:
-                    if o in ps and o != self.a:
-                        d = min(d, L - self.t + math.dist(self.nodes[self.b], self.nodes[o]))
-                for o in self.adj[self.a]:
-                    if o in ps and o != self.b:
-                        d = min(d, self.t + math.dist(self.nodes[self.a], self.nodes[o]))
-        self.shade = 0.0 if d >= self.RAMP else ((self.RAMP - d) / self.RAMP) ** 1.3 * 0.9
+            ways, k, a, b, nodes = self.city.way_to, self.net_kind, self.a, self.b, self.nodes
+            found = []
+            if (k, a, b) in ways:                               # on the way in
+                rest, m = ways[(k, a, b)]
+                found.append((L - self.t + rest, m))
+            elif L - self.t < ramp:
+                c = self.ahead()
+                if (k, b, c) in ways:
+                    rest, m = ways[(k, b, c)]
+                    found.append((L - self.t + math.dist(nodes[b], nodes[c]) + rest, m))
+            if (k, b, a) in ways:                               # on the way out
+                rest, m = ways[(k, b, a)]
+                found.append((self.t + rest, m))
+            elif self._from and self._from[1] == a and (k, a, self._from[0]) in ways:
+                rest, m = ways[(k, a, self._from[0])]
+                found.append((self.t + math.dist(nodes[a], nodes[self._from[0]]) + rest, m))
+            for far, m in found:
+                if far < d:
+                    d, ramp = far, self.city.cutting.get((k, m), self.RAMP)
+        self.shade = 0.0 if d >= ramp else ((ramp - d) / ramp) ** 1.3 * 0.9
         over = self.city.over
         up = over.z((ax, ay), (bx, by), f) if self.net_kind == "road" else 0.0
         z += up
-        self.hidden = d < self.HIDE or (self.city.under_cover(gx, gy) if self.net_kind == "rail" else self.city.under_building(gx, gy)) or \
+        self.hidden = d < self.HIDE * ramp or (self.city.under_cover(gx, gy) if self.net_kind == "rail" else self.city.under_building(gx, gy)) or \
             over.hides(gx, gy, up) or (self.net_kind == "rail" and over.under_flat(gx, gy, (ax, ay), (bx, by))) or \
             (self.net_kind == "road" and up <= 0 and over.under_rail(gx, gy))
         return self.city.proj(gx, gy, z), (dx, dy)
@@ -5167,7 +5272,7 @@ class GraphMover:
     hidden = False
     shade = 0.0      # how far into a tunnel cutting's shadow
     RAMP = 1.3       # length of the darkened ramp at each mouth (tiles)
-    HIDE = 0.6
+    HIDE = 0.46      # gone this far short of the mouth, as a share of the ramp
 
     def depth_limit(self):
         return int(self.g[0]) + int(self.g[1]) + 1

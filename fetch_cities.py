@@ -269,6 +269,60 @@ def coast_water_mask(coast, size):
     return water
 
 
+def moor_platforms(grid, aux, wet_hr, path_lines):
+    """Pontoons and landing stages whose gangway is too thin for the tile grid would
+    float about on their own: give each a gangway to what is nearest (a path line on a
+    bridge), and leave out any with nothing near enough to be moored to."""
+    linked = set()                       # tiles a mapped gangway or footbridge touches
+    for kind, pts in path_lines:
+        if kind & 4:
+            linked.update(line_tiles(pts))
+    seen, loose = set(), []
+    for y0, x0 in zip(*np.nonzero(grid == PIER)):
+        if (x0, y0) in seen:
+            continue
+        body, stack, fast = [], [(int(x0), int(y0))], False
+        seen.add((x0, y0))
+        while stack:
+            x, y = stack.pop()
+            body.append((x, y))
+            for q in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)):
+                if not (0 <= q[0] < GRID and 0 <= q[1] < GRID):
+                    fast = True          # goes on off the map
+                elif grid[q[1], q[0]] == PIER:
+                    if q not in seen:
+                        seen.add(q)
+                        stack.append(q)
+                elif grid[q[1], q[0]] != WATER:
+                    fast = True
+        if not fast and not linked & set(body):
+            loose.append(body)
+    todo = {q for body in loose for q in body}
+    while loose:
+        best = None
+        for body in loose:               # the one nearest to land, or to a pier that is moored
+            for x, y in body:
+                for ty in range(max(0, y - 4), min(GRID, y + 5)):
+                    for tx in range(max(0, x - 4), min(GRID, x + 5)):
+                        if grid[ty, tx] == WATER or (tx, ty) in todo:
+                            continue
+                        d = math.hypot(tx - x, ty - y)
+                        if d <= 4 and (best is None or d < best[0]):
+                            best = (d, body, (x, y), (tx, ty))
+        if best is None:
+            break
+        d, body, (x, y), (tx, ty) = best
+        loose.remove(body)
+        todo -= set(body)
+        if d < 1.5:                      # corner to corner: one more bit of deck
+            grid[y, tx], aux[y, tx] = PIER, 0
+        else:
+            path_lines.append([4, [[x + 0.5, y + 0.5], [tx + 0.5, ty + 0.5]]])
+    for x, y in todo:
+        grid[y, x], aux[y, x] = WATER, 0
+        wet_hr[y * SS:(y + 1) * SS, x * SS:(x + 1) * SS] = True
+
+
 def line_tiles(pts):
     """4-connected list of tiles a polyline (in tile coords) passes through."""
     out = []
@@ -769,7 +823,7 @@ def bake(osm, bbox, lat, climate=None):
         return a.transpose(0, 2, 1, 3).reshape(GRID, GRID, SS * SS)
 
     # fine water outline (5 m): the renderer draws shorelines along it
-    water_hr = np.packbits(np.array(cls) == WATER)
+    wet_hr = np.array(cls) == WATER
     cls_b = blocks(cls)
     aux_b = blocks(aux_img)
     bld_b = blocks(bld)
@@ -1103,6 +1157,8 @@ def bake(osm, bbox, lat, climate=None):
             settlements.append((gx, gy, reach / TILE_M, kind, tags.get("name", "")))
     add_settlements(settlements, grid, aux, bids, cover, buildings)
 
+    moor_platforms(grid, aux, wet_hr, path_lines)
+
     # ---------------------------------------------------------- objects
     objects = []
     # big stretches of land the map says nothing about: fields where there is
@@ -1304,7 +1360,7 @@ def bake(osm, bbox, lat, climate=None):
             "road_layer": road_layer, "rail_layer": rail_layer,
             "climate": dict(climate, dry=dry) if climate else None,
             "portals": portals, "covered": sorted(covered), "buffers": buffers, "fields": fields,
-            "water_hr": base64.b64encode(water_hr.tobytes()).decode(), "water_ss": SS}
+            "water_hr": base64.b64encode(np.packbits(wet_hr).tobytes()).decode(), "water_ss": SS}
 
 
 # ------------------------------------------------------------ sanity check ---
