@@ -857,6 +857,39 @@ def bake(osm, bbox, lat, climate=None):
                     tun_pts[k].add(pkey(p))
                 else:
                     vis_cnt[k][pkey(p)] = vis_cnt[k].get(pkey(p), 0) + 1
+    # a street that dips under a bridge or through a building for a few metres is no
+    # tunnel: keep it an ordinary street (cars are hidden while they're underneath)
+    ground = []
+    for tags, rings, _h, geoms in ways:
+        if road_class(tags):
+            low = not underground(tags)
+        else:
+            low = tags.get("railway") in RAILS and "highway" not in tags and not rail_under(tags)
+        if low and not bridge_layer(tags):
+            ground += [(tproj(a), tproj(b)) for g in geoms for a, b in zip(g, g[1:])]
+
+    def crosses_ground(pts):
+        side = lambda p, q, r: (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+        for a, b in zip(pts, pts[1:]):
+            for c, d in ground:
+                if max(c[0], d[0]) < min(a[0], b[0]) or min(c[0], d[0]) > max(a[0], b[0]) or \
+                        max(c[1], d[1]) < min(a[1], b[1]) or min(c[1], d[1]) > max(a[1], b[1]):
+                    continue
+                if side(a, b, c) * side(a, b, d) < 0 and side(c, d, a) * side(c, d, b) < 0:
+                    return True
+        return False
+    underpass = set()
+    for i, (tags, rings, _h, geoms) in enumerate(ways):
+        if not road_class(tags) or not underground(tags) or len(geoms) != 1 or len(geoms[0]) < 2:
+            continue
+        g = geoms[0]
+        pts = [tproj(p) for p in g]
+        if sum(math.dist(a, b) for a, b in zip(pts, pts[1:])) < 1.6 and \
+                all(vis_cnt["road"].get(pkey(e)) for e in (g[0], g[-1])) and not crosses_ground(pts):
+            underpass.add(i)
+    for i in underpass:
+        for p in ways[i][3][0]:
+            vis_cnt["road"][pkey(p)] = vis_cnt["road"].get(pkey(p), 0) + 1
     portals, buffers = [], []
 
     def line_ends(k, g, rc):
@@ -876,12 +909,12 @@ def bake(osm, bbox, lat, climate=None):
                 buffers.append(rec)
 
     covered = set()        # tiles where something stands over the tracks (or a lane)
-    for tags, rings, _h, geoms in ways:
+    for wi, (tags, rings, _h, geoms) in enumerate(ways):
         hw = tags.get("highway")
         rc = road_class(tags)
-        if not rc or underground(tags):
+        if not rc or underground(tags) and wi not in underpass:
             continue
-        cov = tags.get("covered") == "yes"     # a lane under a building: keep the building
+        cov = tags.get("covered") == "yes" or wi in underpass     # a lane under a building: keep the building
         for g in geoms:
             line_ends("road", g, rc)
         br = tags.get("bridge") not in (None, "no")
@@ -939,6 +972,89 @@ def bake(osm, bbox, lat, climate=None):
                 over_water = base in (WATER, POOL, PIER) or (base == RAIL and aux[y, x] & BRIDGE_FLAG)
                 aux[y, x] = BRIDGE_FLAG if (br and over_water) else 0     # (the next track keeps it)
                 bids[y, x] = 0
+
+    # tunnel mouths clear of what crosses above them, and level with their neighbours:
+    # shorten the way in, back along its line (never past a junction)
+    half = {1: 0.24, 2: 0.32, 3: 0.44}
+    vis_xy = {}
+    for k in vis_cnt:
+        for (la, lo), c in vis_cnt[k].items():
+            q = tproj({"lat": la, "lon": lo})
+            vis_xy[(k, round(q[0], 2), round(q[1], 2))] = c
+    ends = {}
+    for k, ls in (("road", [pts for _rc, pts in road_lines]), ("rail", rail_lines)):
+        for pts in ls:
+            for at in (0, -1):
+                ends[(k, *pts[at])] = (pts, at)
+
+    def shorten(rec, by):
+        """Take up to `by` tiles off the line into mouth rec; the length taken."""
+        hit = ends.get((rec[4], rec[0], rec[1]))
+        if not hit:
+            return 0.0
+        pts, at = hit
+        line = pts if at == -1 else pts[::-1]
+        room = 0.0                              # as far back as the last junction, less a bit
+        for a, b in zip(line[-2::-1], line[:0:-1]):
+            room += math.dist(a, b)
+            if vis_xy.get((rec[4], *a), 0) > 1:
+                break
+        by = left = min(by, room - 0.6)
+        if by < 0.05:
+            return 0.0
+        while math.dist(line[-1], line[-2]) <= left and len(line) > 2:
+            left -= math.dist(line[-1], line[-2])
+            line = line[:-1]
+        a, b = line[-2], line[-1]
+        L = math.dist(a, b) or 1e-6
+        f = max(0.0, 1 - left / L)
+        end = [round(a[0] + (b[0] - a[0]) * f, 2), round(a[1] + (b[1] - a[1]) * f, 2)]
+        if end == a:
+            return 0.0
+        line = line[:-1] + [end]
+        pts[:] = line if at == -1 else line[::-1]
+        ends[(rec[4], *end)] = (pts, at)
+        L = math.dist(a, end)
+        rec[:4] = [end[0], end[1], round((end[0] - a[0]) / L, 3), round((end[1] - a[1]) / L, 3)]
+        return by
+    over = [(a, b, half[rc]) for rc, pts in road_lines for a, b in zip(pts, pts[1:])] + \
+           [(a, b, 0.2) for pts in rail_lines for a, b in zip(pts, pts[1:])]
+
+    def seg_gap(q, a, b):
+        vx, vy = b[0] - a[0], b[1] - a[1]
+        t = ((q[0] - a[0]) * vx + (q[1] - a[1]) * vy) / (vx * vx + vy * vy or 1e-9)
+        t = min(1.0, max(0.0, t))
+        return math.hypot(q[0] - a[0] - t * vx, q[1] - a[1] - t * vy)
+
+    def blocked(rec):
+        q, own = rec[:2], ends.get((rec[4], rec[0], rec[1]))
+        own = {tuple(v) for v in own[0]} if own else set()
+        for a, b, w in over:
+            if abs(a[0] - q[0]) > 6 and abs(b[0] - q[0]) > 6 or tuple(a) in own or tuple(b) in own:
+                continue
+            L = math.dist(a, b)
+            if L > 1e-6 and abs((b[0] - a[0]) * rec[2] + (b[1] - a[1]) * rec[3]) / L < 0.93 and \
+                    seg_gap(q, a, b) < w + 0.12:
+                return True
+        return False
+    for rec in portals:
+        if rec[4] != "road":
+            continue
+        cut = 0.0
+        while cut < 1.8 and blocked(rec):
+            if not shorten(rec, 0.2):
+                break
+            cut += 0.2
+    for _ in range(3):
+        for r in portals:
+            for o in portals:
+                if o is r or r[4] != o[4] or r[2] * o[2] + r[3] * o[3] < 0.9:
+                    continue
+                along = (r[0] - o[0]) * o[2] + (r[1] - o[1]) * o[3]
+                across = abs(-(r[0] - o[0]) * o[3] + (r[1] - o[1]) * o[2])
+                both = half[r[5]] + half[o[5]] if r[4] == "road" else 0.4
+                if 0.1 < along < 3 and across < both + 0.3:
+                    shorten(r, along)            # r reaches further in than its neighbour
 
     # the lesser ways, drawn but never driven: [kind, points], kind 0 footpath or
     # steps, 1 farm or forest track, 2 service lane (+4: on a bridge)

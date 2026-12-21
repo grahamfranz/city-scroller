@@ -42,7 +42,7 @@ import pygame  # noqa: E402
 
 DATA_DIR = os.path.expanduser("~/.local/share/city-scroller/cities")
 CACHE_DIR = os.path.expanduser("~/.cache/city-scroller")
-RENDER_VERSION = 52
+RENDER_VERSION = 55
 
 TW, TH = 32, 16          # tile diamond size in base pixels
 HW, HH = TW // 2, TH // 2
@@ -196,6 +196,11 @@ OVER_H = 7            # px a road rises to pass over another road or railway
 OVER_SLOPE = 2.4      # px per tile on the approaches
 
 
+def segs_cross(a, b, c, d):
+    side = lambda p, q, r: (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+    return side(a, b, c) * side(a, b, d) < 0 and side(c, d, a) * side(c, d, b) < 0
+
+
 class Overpasses:
     """Heights of roads that cross over other roads or railways.
 
@@ -209,6 +214,51 @@ class Overpasses:
         self.prof, self.pieces, self.zn = {}, {}, {}
         self.lift_roads(data)
         self.rail_bridges(data)
+        self.flat_bridges(data)
+
+    def flat_bridges(self, data):
+        """Road bridges over a railway that could not be raised (they go on over water,
+        say) are drawn flat across the tracks: trains must still pass underneath."""
+        n = data["grid"]
+        key = lambda q: (round(q[0], 2), round(q[1], 2))
+        self.flat_at, self.rail_level = {}, {}
+        rails = data.get("rails") or []
+        lower = {}
+        for pts, l in zip(rails, data.get("rail_layer") or [0] * len(rails)):
+            for pc in clip_polyline(pts, n):
+                pc = [key(q) for q in pc]
+                for a, b in zip(pc, pc[1:]):
+                    self.rail_level[(a, b)] = self.rail_level[(b, a)] = l
+                    for x in range(int(min(a[0], b[0])), int(max(a[0], b[0])) + 1):
+                        for y in range(int(min(a[1], b[1])), int(max(a[1], b[1])) + 1):
+                            lower.setdefault((x, y), []).append((a, b, l))
+        if not lower:
+            return
+        roads = data.get("roads") or []
+        for (rc, pts), l in zip(roads, data.get("road_layer") or [0] * len(roads)):
+            if not l:
+                continue
+            for pc in clip_polyline(pts, n):
+                pc = [key(q) for q in pc]
+                for a, b in zip(pc, pc[1:]):
+                    if (a, b) in self.prof:
+                        continue
+                    cells = [(x, y) for x in range(int(min(a[0], b[0])) - 1, int(max(a[0], b[0])) + 2)
+                             for y in range(int(min(a[1], b[1])) - 1, int(max(a[1], b[1])) + 2)]
+                    w = ROAD_W[rc] + 0.12
+                    if any(k < l and min(seg_dist(*c, a, b), seg_dist(*d, a, b), seg_dist(*a, c, d),
+                                         seg_dist(*b, c, d)) < w or k < l and segs_cross(a, b, c, d)
+                           for q in cells for c, d, k in lower.get(q, ())):
+                        for q in cells:
+                            self.flat_at.setdefault(q, []).append((a, b, w, l))
+
+    def under_flat(self, gx, gy, a, b):
+        """Is a train here, on the track from a to b, beneath a bridge drawn flat?"""
+        near = self.flat_at.get((int(gx), int(gy)))
+        if not near:
+            return False
+        l = self.rail_level.get((a, b), 0)
+        return any(l < k and seg_dist(gx, gy, c, d) < w for c, d, w, k in near)
 
     def rail_bridges(self, data):
         """Short decks where a railway on a bridge crosses a street on the ground
@@ -1083,12 +1133,53 @@ class CityRenderer:
             runs.append(cur)
         return [r for r in runs if math.dist(r[0], r[-1]) > 0.3 or len(r) > 2]
 
+    FOOTBRIDGE_C = (166, 158, 144)
+
+    def footbridge_decks(self, run):
+        """The part of a footbridge over the water, a little raised, in short pieces for
+        the back-to-front pass, so that boats pass beneath it."""
+        wet = [self.t[int((a[1] + b[1]) / 2)][int((a[0] + b[0]) / 2)] in (WATER, POOL)
+               for a, b in zip(run, run[1:])]
+        i = 0
+        while i < len(wet):
+            if not wet[i]:
+                i += 1
+                continue
+            j = i
+            while j < len(wet) and wet[j]:
+                j += 1
+            at = [0.0]                                    # tiles along from the bank
+            for a, b in zip(run[i:j], run[i + 1:j + 1]):
+                at.append(at[-1] + math.dist(a, b))
+            z = [min(4.0, 8 * v, 8 * (at[-1] - v)) for v in at]
+            for k in range(i, j):
+                a, b = run[k], run[k + 1]
+                self.footbridges.append(["footbridge", (a[0] + b[0]) / 2, (a[1] + b[1]) / 2,
+                                         (a, b, z[k - i], z[k - i + 1])])
+            i = j
+
+    def draw_footbridge(self, s, depth, gx, gy, rec):
+        a, b, za, zb = rec
+        sx, sy = self.p(gx, gy)
+
+        def draw(tmp):
+            p = self.p
+            L = math.dist(a, b) or 1e-6
+            nx, ny = -(b[1] - a[1]) / L * 0.06, (b[0] - a[0]) / L * 0.06
+            self.quad(tmp, [p(a[0] + nx, a[1] + ny, za), p(b[0] + nx, b[1] + ny, zb),
+                            p(b[0] - nx, b[1] - ny, zb), p(a[0] - nx, a[1] - ny, za)], self.FOOTBRIDGE_C)
+            pa, pb = p(*a, za), p(*b, zb)
+            pygame.draw.line(tmp, self.FOOTBRIDGE_C, pa, pb)
+            pygame.draw.line(tmp, (110, 104, 96), (pa[0], pa[1] + 1), (pb[0], pb[1] + 1))
+        self.stamp(s, depth, int(sx) - 14, int(sy) - 16, 28, 26, int(gx) + int(gy) + 1, draw)
+
     def draw_paths(self, s):
         """Footpaths, steps, farm tracks and service lanes: drawn, never driven."""
         snow = self.season == "snow"
         path_c = (232, 234, 238) if snow else (220, 210, 180)
         track_c = (204, 206, 208) if snow else (196, 178, 138)
-        deck_c = (166, 158, 144)
+        deck_c = self.FOOTBRIDGE_C
+        self.footbridges = []
         lines = self.data.get("paths") or []
         # lanes (under), then tracks, then footpaths on top
         for want in (2, 1, 0):
@@ -1103,8 +1194,11 @@ class CityRenderer:
                     elif kind & 4:                   # a footbridge: a narrow deck with its shadow
                         sh = [(x, y) for x, y in ((q[0] + 0.12, q[1] + 0.12) for q in run)]
                         self.ribbon(s, sh, 0.06, (40, 70, 120), caps=False)
-                        self.ribbon(s, run, 0.06, deck_c, caps=False)
-                        pygame.draw.lines(s, (110, 104, 96), False, [self.p(*q) for q in run])
+                        for a, b in zip(run, run[1:]):
+                            if self.t[int((a[1] + b[1]) / 2)][int((a[0] + b[0]) / 2)] not in (WATER, POOL):
+                                self.ribbon(s, [a, b], 0.06, deck_c, caps=False)
+                                pygame.draw.line(s, (110, 104, 96), self.p(*a), self.p(*b))
+                        self.footbridge_decks(run)
                     else:
                         pygame.draw.lines(s, path_c, False, [self.p(*q) for q in run])
 
@@ -3128,6 +3222,8 @@ class CityRenderer:
         kind, gx, gy, hm = o
         if kind in ("portal", "buffer"):
             return self.draw_portal(s, depth, kind, hm)
+        if kind == "footbridge":
+            return self.draw_footbridge(s, depth, gx, gy, hm)
         if kind == "lifeguard":
             return self.beach_thing(s, kind, gx, gy, hm)
         p = self.p
@@ -3150,6 +3246,11 @@ class CityRenderer:
             sx, sy = p(gx, gy)
             sx, sy = int(sx), int(sy)
             hh = int(hpx)
+            if kind != "crane" and self.data["tiles"][int(gy)][int(gx)] == WATER:
+                # out in the water (the end of a mole too thin for the map): a stone footing
+                pygame.draw.ellipse(tmp, (112, 104, 94), (sx - 9, sy - 2, 18, 9))
+                tmp.fill((112, 104, 94), (sx - 9, sy - 1, 18, 4))
+                pygame.draw.ellipse(tmp, (184, 176, 160), (sx - 9, sy - 5, 18, 9))
             if kind == "mast":
                 pygame.draw.line(tmp, (150, 150, 156), (sx - 2, sy), (sx, sy - hh))
                 pygame.draw.line(tmp, (110, 110, 116), (sx + 2, sy), (sx, sy - hh))
@@ -3488,6 +3589,8 @@ class CityRenderer:
         for kind, recs in (("portal", self.portal_groups()), ("buffer", self.data.get("buffers", ()))):
             for rec in recs:
                 per_tile.setdefault((int(rec[0]), int(rec[1])), []).append([kind, rec[0], rec[1], rec])
+        for rec in self.footbridges:
+            per_tile.setdefault((int(rec[1]), int(rec[2])), []).append(rec)
         for v in per_tile.values():
             v.sort(key=lambda o: o[1] + o[2])
 
@@ -5057,7 +5160,8 @@ class GraphMover:
         up = over.z((ax, ay), (bx, by), f) if self.net_kind == "road" else 0.0
         z += up
         self.hidden = d < self.HIDE or (self.city.under_cover(gx, gy) if self.net_kind == "rail" else self.city.under_building(gx, gy)) or \
-            over.hides(gx, gy, up) or (self.net_kind == "road" and up <= 0 and over.under_rail(gx, gy))
+            over.hides(gx, gy, up) or (self.net_kind == "rail" and over.under_flat(gx, gy, (ax, ay), (bx, by))) or \
+            (self.net_kind == "road" and up <= 0 and over.under_rail(gx, gy))
         return self.city.proj(gx, gy, z), (dx, dy)
 
     hidden = False
