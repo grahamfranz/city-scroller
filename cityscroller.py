@@ -43,7 +43,7 @@ import pygame  # noqa: E402
 
 DATA_DIR = os.path.expanduser("~/.local/share/city-scroller/cities")
 CACHE_DIR = os.path.expanduser("~/.cache/city-scroller")
-RENDER_VERSION = 57
+RENDER_VERSION = 58
 
 TW, TH = 32, 16          # tile diamond size in base pixels
 HW, HH = TW // 2, TH // 2
@@ -2317,6 +2317,21 @@ class CityRenderer:
                     inner = [at(*hp(0.12, 0.12)), at(*hp(b - 0.1, 0.12)), at(*hp(b - 0.1, b - 0.1)),
                              at(*hp(0.12, b - 0.1))]
                     pygame.draw.polygon(art, (98, 172, 74), inner)
+                    # the outfield edge: a dirt warning track from one foul line to the
+                    # other, open where two diamonds share an outfield
+                    others = [f for f in self.fields if f[5] == 4 and (f[0], f[1]) != (cx, cy)]
+                    far = side * 0.95
+                    prev = None
+                    for i in range(25):
+                        t = i * math.pi / 48
+                        q = hp(far * math.cos(t), far * math.sin(t))
+                        gx, gy = g(*q)
+                        shared = any(abs((gx - f[0]) * math.cos(f[4]) + (gy - f[1]) * math.sin(f[4])) < f[2] / 2 and
+                                     abs(-(gx - f[0]) * math.sin(f[4]) + (gy - f[1]) * math.cos(f[4])) < f[3] / 2
+                                     for f in others)
+                        if prev and not shared:
+                            pygame.draw.line(art, dirt, at(*prev), at(*q), 2)
+                        prev = None if shared else q
                     pygame.draw.line(art, white, at(*hp(0, 0)), at(*hp(side * 0.95, 0)))
                     pygame.draw.line(art, white, at(*hp(0, 0)), at(*hp(0, side * 0.95)))
                     for q in (hp(b, 0), hp(b, b), hp(0, b), hp(0.05, 0.05)):
@@ -4151,7 +4166,7 @@ class City:
     CROWNS = ((255, 214, 150), (70, 130, 255), (215, 70, 200), (50, 205, 170), (140, 90, 255))
     # street light by kind of lamp: reach in px, colour (side street, street, main road, lantern, sports ground)
     LAMP_LIGHT = ((13, (255, 186, 104)), (17, (255, 192, 112)), (21, (244, 226, 196)), (11, (255, 206, 132)),
-                  (50, (196, 208, 218)))
+                  (76, (196, 208, 218)))
 
     @property
     def lights(self):
@@ -4183,7 +4198,7 @@ class City:
                 lamps = lamps[lamps[:, 6] != 4]         # no game on: the sports ground is dark
             for band, (inner, outer, k) in enumerate(((0.8, 1.0, 0.17), (0.58, 0.8, 0.36), (0.33, 0.58, 0.6),
                                                       (0.0, 0.33, 0.85))):      # dimmest first
-                for style, (reach, col) in enumerate(self.LAMP_LIGHT):
+                for style, (reach, col) in enumerate(self.LAMP_LIGHT[:4]):
                     L_ = lamps[lamps[:, 6] == style]
                     if not len(L_):
                         continue
@@ -4198,6 +4213,26 @@ class City:
                             px, py = px[ok], py[ok]
                             vis = depth[px, py] <= L_[ok, 7]
                             shine[px[vis], py[vis]] = c
+            # sports grounds: the masts' light adds up to one even, soft-edged pool
+            reach, col = self.LAMP_LIGHT[4]
+            flood = {}
+            dx, dy = np.meshgrid(np.arange(-reach, reach + 1), np.arange(-reach // 2, reach // 2 + 1), indexing="ij")
+            fall = np.clip(1 - np.hypot(dx, dy * 2) / reach, 0, 1) ** 1.2
+            for x, y, lim in lamps[lamps[:, 6] == 4][:, [4, 5, 7]].tolist():
+                x0, x1 = max(0, x - reach), min(W, x + reach + 1)
+                y0, y1 = max(0, y - reach // 2), min(H, y + reach // 2 + 1)
+                if x1 <= x0 or y1 <= y0:
+                    continue
+                f = fall[x0 - x + reach:x1 - x + reach, y0 - y + reach // 2:y1 - y + reach // 2]
+                if not flood:
+                    flood["all"] = np.zeros((W, H), dtype=np.float32)
+                flood["all"][x0:x1, y0:y1] += f * (depth[x0:x1, y0:y1] <= lim)
+            if flood:
+                px, py = np.nonzero(flood["all"] > 0.06)
+                k = np.minimum(1, flood["all"][px, py] / 0.75)
+                k = np.ceil(k * 6) / 6 * 0.78                      # in a few steps, like the street lamps
+                shine[px, py] = np.maximum(shine[px, py], (k[:, None] * np.array(col)).astype(np.uint8))
+                del flood
             # floodlit churches, domes; stadiums and some sports grounds in the evening
             if self._marks is not None:
                 if h >= 17 or h < 1.5:
