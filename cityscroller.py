@@ -63,7 +63,7 @@ LANDMARK, STADIUM = 1, 2     # marks in the depth picture's green channel
 DIRS = ((1, 0), (-1, 0), (0, 1), (0, -1))
 
 
-# ---------------------------------------------------------------- colours ---
+# ---------------------------------------------------------------- colors ---
 def shade(c, f):
     return tuple(max(0, min(255, int(v * f))) for v in c[:3])
 
@@ -537,7 +537,7 @@ class Overpasses:
                 if z + STEEP * L < min(cap.get(o, 99), 3 * OVER_H):
                     cap[o] = z + STEEP * L
                     heapq.heappush(heap, (cap[o], o))
-        # edge directions at shared points, so neighbouring pieces join without gaps
+        # edge directions at shared points, so neighboring pieces join without gaps
         dirs, style = {}, {}
         for i, (rc, pts, l, (ow, lanes)) in enumerate(lines):
             lifted = l and find(i) in level
@@ -651,7 +651,7 @@ def box_sum(a, r):
 
 def floor_map(data):
     """Floors on each building tile.  Most buildings have no height on the map: those
-    count like their neighbours with one, else like a typical building of their kind."""
+    count like their neighbors with one, else like a typical building of their kind."""
     import numpy as np
     t = np.asarray(data["tiles"])
     h = np.asarray(data["heights"], dtype=np.float64)
@@ -666,7 +666,7 @@ def floor_map(data):
 
 def beach_busy(data):
     """How popular each beach tile is, 0..1: by the amount of building (and parking)
-    within a few hundred metres.  Dunes, golf bunkers and lone shores come out at 0."""
+    within a few hundred meters.  Dunes, golf bunkers and lone shores come out at 0."""
     import numpy as np
     t = np.asarray(data["tiles"])
     aux = np.asarray(data.get("aux") or np.zeros_like(t))
@@ -788,8 +788,8 @@ class CityRenderer:
             for piece in clip_polyline(pts, self.n):
                 self.road_lines.append((rc, piece))
                 self.road_meta.append((ow, ln))
-        # yellow centre lines for opposing traffic: the Americas; white elsewhere
-        self.yellow_centre = data.get("lon", 0) < -30
+        # yellow center lines for opposing traffic: the Americas; white elsewhere
+        self.yellow_center = data.get("lon", 0) < -30
         self.seg_meta = {}
         for (rc, pts), m in zip(self.road_lines, self.road_meta):
             for a, b in zip(pts, pts[1:]):
@@ -850,7 +850,7 @@ class CityRenderer:
                      "winter": ((152, 138, 96), 0.68), "snow": ((234, 238, 244), 0.86)}
 
     def sc(self, c):
-        """A single green colour, recoloured for the season (same rule as season_ground)."""
+        """A single green color, recolored for the season (same rule as season_ground)."""
         t = self.SEASON_GROUND.get(self.season)
         if not t:
             return c
@@ -858,7 +858,7 @@ class CityRenderer:
         return tuple(int(a * (1 - f) + b * f) for a, b in zip(c, col))
 
     def season_ground(self, s):
-        """Recolour the green ground (lawns, parks, pitches, cemeteries) for the
+        """Recolor the green ground (lawns, parks, pitches, cemeteries) for the
         season.  Done on the flat ground layer, before trees and buildings."""
         target = self.SEASON_GROUND.get(self.season)
         if not target:
@@ -1138,7 +1138,7 @@ class CityRenderer:
                     pygame.draw.polygon(s, col, [a, b, edge(pc, 1, sd * w, -99), edge(pc, 0, sd * w, -99)])
             for pc in lot:
                 strip(pc, ROAD_W[pc["rc"]] + 0.12, conc)
-            # this tile's concrete edging may have run over a parallel carriageway
+            # this tile's concrete edging may have run over a parallel roadway
             # drawn with an earlier tile: lay that asphalt again too
             lay = [o for dx, dy in ((-1, -1), (0, -1), (-1, 0), (1, -1), (-1, 1))
                    for o in self.over.pieces.get((x + dx, y + dy), ())
@@ -1163,21 +1163,21 @@ class CityRenderer:
                     pygame.draw.line(s, (206, 204, 196), edge(pc, 0, off, 1), edge(pc, 1, off, 1))
 
     def lane_lines(self, rc, oneway, lanes):
-        """(offset, on, period, colour) of each lane line; same rules as markings()."""
+        """(offset, on, period, color) of each lane line; same rules as markings()."""
         white, yellow = (220, 220, 210), (226, 192, 60)
         w = ROAD_W[rc]
         if oneway:
             n = min(lanes or (3 if rc == 3 else 2 if rc == 2 else 1), max(1, int(2 * w / 0.2)))
             return [(-w + 2 * w * k / n, 0.2, 0.5, white) for k in range(1, n)]
         per = min(max(1, (lanes or 2) // 2), max(1, int(w / 0.2)))
-        if self.yellow_centre and rc >= 2:
+        if self.yellow_center and rc >= 2:
             out = [(-0.035, 1, 1, yellow), (0.035, 1, 1, yellow)]
         else:
-            out = [(0, 0.2, 0.45, yellow if self.yellow_centre else white)]
+            out = [(0, 0.2, 0.45, yellow if self.yellow_center else white)]
         return out + [(sg * w * j / per, 0.2, 0.5, white) for j in range(1, per) for sg in (-1, 1)]
 
     def country(self, gx, gy):
-        """Open country here: lanes without pavements, markings or lamps."""
+        """Open country here: lanes without sidewalks, markings or lamps."""
         if getattr(self, "_busy", None) is None:
             self._busy = built_up(self.data)
         n = self.n
@@ -1200,7 +1200,7 @@ class CityRenderer:
 
     def path_runs(self, pts, kind):
         """The stretches of a footpath, track or lane worth drawing: not on a building,
-        paved square or the water (unless on a bridge), and not a pavement or verge
+        paved square or the water (unless on a bridge), and not a sidewalk or verge
         running along a street or railway."""
         n, bridge = self.n, kind & 4
         lane = (kind & 3) == 2
@@ -1316,7 +1316,7 @@ class CityRenderer:
         # sidewalks, then asphalt, then markings
         for rc, pts in roads:
             if rc < 3:
-                for run in self.runs(pts, False):          # no pavements out in the country
+                for run in self.runs(pts, False):          # no sidewalks out in the country
                     self.ribbon(s, run, ROAD_W[rc] + 0.12, SIDEWALK)
         for rc, pts in sorted(roads, key=lambda r: r[0]):
             self.ribbon(s, pts, ROAD_W[rc], ASPHALT_HW if rc == 3 else ASPHALT)
@@ -1329,13 +1329,13 @@ class CityRenderer:
             else:
                 self.markings(s, rc, pts, ow, lanes, ROAD_W[rc] + 0.15)
         self.slip_ramps(s)
-        # clear markings out of junction boxes (centre lines shouldn't cross them)
+        # clear markings out of junction boxes (center lines shouldn't cross them)
         for (jx, jy), (deg, wmax, rcmax) in self.junctions.items():
             if up.get((round(jx, 2), round(jy, 2)), 0) > 0:
                 continue
             self.disc(s, jx, jy, wmax * 0.98, ASPHALT_HW if rcmax == 3 else ASPHALT)
-        # zebra crossings only at simple, isolated street junctions (not
-        # dual-carriageway tangles, not on bridges)
+        # crosswalks only at simple, isolated street junctions (not
+        # divided-road tangles, not on bridges)
         jl = list(self.junctions)
         jgrid = {}
         for q in jl:
@@ -1510,8 +1510,8 @@ class CityRenderer:
                         pygame.draw.line(s, (150, 144, 136), edge(pc, 0, off, 1), edge(pc, 1, off, 1))
 
     def markings(self, s, rc, pts, oneway, lanes, trim, z=0):
-        """Lane markings.  One-way carriageways: white lane dividers only.
-        Two-way: a centre line (double solid yellow on main roads in the
+        """Lane markings.  One-way roads: white lane dividers only.
+        Two-way: a center line (double solid yellow on main roads in the
         Americas, dashed white elsewhere) plus white lane dividers each side."""
         white, yellow = (220, 220, 210), (226, 192, 60)
         w = ROAD_W[rc]
@@ -1522,7 +1522,7 @@ class CityRenderer:
                 self.dashes(s, pts, -w + 2 * w * k / n, 0.2, 0.5, white, trim, z)
             return
         per = min(max(1, (lanes or 2) // 2), max(1, int(w / 0.2)))   # lanes each way
-        if self.yellow_centre:
+        if self.yellow_center:
             if rc >= 2:
                 self.dashes(s, pts, -0.035, 1, 1, yellow, trim, z)
                 self.dashes(s, pts, 0.035, 1, 1, yellow, trim, z)
@@ -1615,7 +1615,7 @@ class CityRenderer:
         up = lambda a: np.repeat(np.repeat(a, K, 0), K, 1)
         W = np.where(up(refine), H, up(drawn))                # wanted water, per 5 m sample
         Dw = up(drawn)
-        # marching cells sit between sample centres; process mixed cells and
+        # marching cells sit between sample centers; process mixed cells and
         # cells whose samples disagree with what was drawn
         c4 = [W[:-1, :-1], W[:-1, 1:], W[1:, 1:], W[1:, :-1]]
         mixed = (c4[0] != c4[1]) | (c4[1] != c4[2]) | (c4[2] != c4[3])
@@ -1626,7 +1626,7 @@ class CityRenderer:
             return
         todo = todo[np.argsort(todo[:, 0] + todo[:, 1], kind="stable")]   # back to front
 
-        # land colour per tile, sampled from what pass 1 drew
+        # land color per tile, sampled from what pass 1 drew
         p = self.p
         col_cache = {}
 
@@ -1669,7 +1669,7 @@ class CityRenderer:
             elif len(mids) == 4:
                 edges.append((mids[0][0], mids[1][0]))
                 edges.append((mids[2][0], mids[3][0]))
-            # colour: the tile under a land corner (prefer one drawn as land)
+            # color: the tile under a land corner (prefer one drawn as land)
             lc = None
             for k in range(4):
                 if not wet[k]:
@@ -1798,7 +1798,7 @@ class CityRenderer:
                 self.surf.append([round((i + 0.5) / K, 3), round((j + 0.5) / K, 3), round(nx, 2), round(ny, 2)])
 
     # ================================================================ ground
-    # per season: (soil or crop, row colour) choices for farm parcels
+    # per season: (soil or crop, row color) choices for farm parcels
     FIELDS = {"summer": (((94, 146, 56), (66, 116, 42)), ((122, 164, 72), (92, 138, 54)),
                          ((208, 184, 100), (184, 156, 76))),
               "spring": (((136, 108, 76), (112, 152, 70)), ((128, 100, 70), (106, 82, 56)),
@@ -2020,14 +2020,14 @@ class CityRenderer:
         yellow = (226, 192, 60)
         straight_x = conn >= {(1, 0), (-1, 0)} and not ({(0, 1), (0, -1)} & conn)
         straight_y = conn >= {(0, 1), (0, -1)} and not ({(1, 0), (-1, 0)} & conn)
-        # part of a wide (multi-tile) road? then no crossings / centre lines
+        # part of a wide (multi-tile) road? then no crossings / center lines
         wide = any(self.tile(x + ax, y + ay) in ROADLIKE and self.tile(x + bx, y + by) in ROADLIKE
                    and self.tile(x + ax + bx, y + ay + by) in ROADLIKE
                    for (ax, ay), (bx, by) in (((1, 0), (0, 1)), ((1, 0), (0, -1)),
                                               ((-1, 0), (0, 1)), ((-1, 0), (0, -1))))
         inter = len(conn) >= 3 and not wide
         if wide:
-            # merge with neighbours into one carriageway: fill the full tile
+            # merge with neighbors into one roadway: fill the full tile
             self.sub(s, x, y, z, asph, 0, 0, 1, 1)
             for d, (u0, v0, u1, v1) in (((1, 0), (1, 0, 1, 1)), ((-1, 0), (0, 0, 0, 1)),
                                         ((0, 1), (0, 1, 1, 1)), ((0, -1), (0, 0, 1, 0))):
@@ -2040,7 +2040,7 @@ class CityRenderer:
                 self.line(s, (210, 210, 200), (x + 0.5, y + 0.2), (x + 0.5, y + 0.55), z)
             return
 
-        def centre(u0, v0, u1, v1):
+        def center(u0, v0, u1, v1):
             if rc == 1:
                 self.line(s, white, (x + u0, y + v0), (x + u0 + (u1 - u0) * 0.45, y + v0 + (v1 - v0) * 0.45), z)
             elif rc == 2:
@@ -2055,21 +2055,21 @@ class CityRenderer:
                 self.line(s, yellow, (x + u0, y + v0), (x + u1, y + v1), z)
 
         if straight_x:
-            centre(0.0, 0.5, 1.0, 0.5)
+            center(0.0, 0.5, 1.0, 0.5)
         elif straight_y:
-            centre(0.5, 0.0, 0.5, 1.0)
+            center(0.5, 0.0, 0.5, 1.0)
         else:
             for d in conn:
                 if d == (1, 0):
-                    centre(a1, 0.5, 1.0, 0.5)
+                    center(a1, 0.5, 1.0, 0.5)
                 elif d == (-1, 0):
-                    centre(0.0, 0.5, a0, 0.5)
+                    center(0.0, 0.5, a0, 0.5)
                 elif d == (0, 1):
-                    centre(0.5, a1, 0.5, 1.0)
+                    center(0.5, a1, 0.5, 1.0)
                 else:
-                    centre(0.5, 0.0, 0.5, a0)
+                    center(0.5, 0.0, 0.5, a0)
         if inter and rc < 3 and z == 0:
-            # zebra crossings on each approach
+            # crosswalks on each approach
             for d in conn:
                 for k in range(int(hw * 2 / 0.09)):
                     w = a0 + 0.05 + k * 0.09
@@ -2083,7 +2083,7 @@ class CityRenderer:
                         self.line(s, white, (x + w, y + v), (x + w, y + v + 0.1), z)
 
     def road(self, s, x, y):
-        # sidewalk speckle + kerb line, then asphalt
+        # sidewalk speckle + curb line, then asphalt
         self.speckle(s, x, y, 0, [(158, 156, 150), (186, 184, 176)], 3)
         self.road_surface(s, x, y, 0)
 
@@ -2256,7 +2256,7 @@ class CityRenderer:
         return False
 
     def field_marks(self, s):
-        """Every sports ground drawn from its real rectangle (centre, length, width,
+        """Every sports ground drawn from its real rectangle (center, length, width,
         angle): stripes, lines, courts, tracks.  Each is painted on a scrap picture
         and kept only where the ground is sports ground, so nothing spills onto the
         streets or buildings round it."""
@@ -2264,7 +2264,7 @@ class CityRenderer:
         white = (236, 236, 230)
         order = sorted(self.fields, key=lambda f: f[5] != 5)      # tracks under their infields
         self.marked = []
-        centres = [(f[0], f[1]) for f in self.fields if f[5] != 5]
+        centers = [(f[0], f[1]) for f in self.fields if f[5] != 5]
         for cx, cy, L, W, ang, sport, home in order:
             if self.tile(int(cx), int(cy)) != PITCH:
                 continue
@@ -2458,7 +2458,7 @@ class CityRenderer:
                     il, iw = L - 2 * tw, W - 2 * tw
                     oval(il, iw, (88, 160, 66))
                     if not any(abs((qx - cx) * c + (qy - cy) * sn) < il / 2 and
-                               abs(-(qx - cx) * sn + (qy - cy) * c) < iw / 2 for qx, qy in centres):
+                               abs(-(qx - cx) * sn + (qy - cy) * c) < iw / 2 for qx, qy in centers):
                         fl, fw = min(il - iw * 0.5, iw * 1.6), iw * 0.8
                         grass(fl, fw)
                         football(fl, fw)
@@ -2466,7 +2466,7 @@ class CityRenderer:
             s.blit(art, (left, top))
 
     def pitch_overlays(self, s):
-        """Centre circles / baseball diamonds, drawn once per pitch area."""
+        """Center circles / baseball diamonds, drawn once per pitch area."""
         if self.fields is not None:
             self.field_marks(s)
             return
@@ -2599,7 +2599,7 @@ class CityRenderer:
         return comp, info
 
     def pick_tall(self, info):
-        """The few towers with coloured light round the top, and those with a red
+        """The few towers with colored light around the top, and those with a red
         warning light: the tallest first, none close to another."""
         for what, least, gap, most in (("crown", 18, 16, 9), ("warn", 22, 9, 40)):
             chosen = []
@@ -2615,7 +2615,7 @@ class CityRenderer:
     def nearby_levels(self, mx, my, r=15):
         """Median mapped height (levels) of the buildings within r tiles (300 m),
         or None if fewer than 4 nearby buildings have a mapped height.  Works the
-        same anywhere: unmapped buildings take after their mapped neighbours."""
+        same anywhere: unmapped buildings take after their mapped neighbors."""
         if getattr(self, "_known", None) is None:
             self._known = {}
             bids, recs = self.bids, self.brecs
@@ -2669,7 +2669,7 @@ class CityRenderer:
         guessed = not lv
         near = self.nearby_levels(mx, my) if guessed and zone in (RES, COM) and not kind else None
         # a big shop on one floor: supermarket, furniture store, warehouse club.  (In the
-        # middle of a city one with no mapped height is as tall as its neighbours.)
+        # middle of a city one with no mapped height is as tall as its neighbors.)
         store = bool(rec and rec.get("shop")) and zone == COM and not kind and len(tiles) >= 8 and \
             (near is None or near < 3.5 if guessed else lv <= 2)
         if store:
@@ -2678,7 +2678,7 @@ class CityRenderer:
             # out in open country the nearest mapped heights may be the town's: a farmhouse
             lv = rng.choice((1.6, 2, 2, 2.5))
         elif guessed and near:
-            # like the neighbours whose heights are mapped (Copacabana's towers,
+            # like the neighbors whose heights are mapped (Copacabana's towers,
             # a street of row houses), give or take
             lv = max(1.6, round(near * rng.uniform(0.75, 1.2), 1))
         elif guessed:
@@ -2753,7 +2753,7 @@ class CityRenderer:
             b["kind"] = "civic"
             b["walls"] = wall or rng.choice(STONE)
             b["roof"] = roof or rng.choice(CIVIC_ROOFS)
-        # soften OSM colours a touch so they sit in the palette
+        # soften OSM colors a touch so they sit in the palette
         if wall:
             b["walls"] = mix(b["walls"], (170, 168, 160), 0.15)
 
@@ -2846,7 +2846,7 @@ class CityRenderer:
                     ox, oy = self.org
                     (ax, ay), (bx, by) = face[0], face[1]
                     line = [int(ax) + ox, int(ay) + oy, int(bx) + ox, int(by) + oy]
-                    if b.get("crown"):                          # coloured light round the top at night
+                    if b.get("crown"):                          # colored light around the top at night
                         self.life.setdefault("strips", []).append([*line, int(h), x + y + 1, b["crown"]])
                     if self.near_road(x, y):                    # a bright lobby
                         self.life.setdefault("strips", []).append([*line, 0, x + y + 1, 0])
@@ -3289,7 +3289,7 @@ class CityRenderer:
 
     # ============================================================== objects
     def oriented_box(self, s, e, u, hw, t, h, side, top):
-        """A slab standing across a line: centred on e, half-width hw across the
+        """A slab standing across a line: centered on e, half-width hw across the
         direction u, thickness t along u, h px tall.  Returns the near face corners."""
         p = self.p
         ex, ey = e
@@ -3545,7 +3545,7 @@ class CityRenderer:
         for x in range(-w, w):
             foot = d * math.sqrt(max(0.0, 1 - (x / w) ** 2))
             col = shade(stone, 1.0 - 0.3 * (x + w) / (2 * w))
-            gap = int(math.asin(x / w) * w) % 5 >= 3         # columns closer together round the side
+            gap = int(math.asin(x / w) * w) % 5 >= 3         # columns closer together around the side
             s.fill(col, (sx + x, int(sy + foot) - h - 2, 1, h))
             if gap:
                 s.fill(shade(col, 0.55), (sx + x, int(sy + foot) - h + 3, 1, h - 6))
@@ -3631,7 +3631,7 @@ class CityRenderer:
                 return False
             if any(abs(qx - gx) + abs(qy - gy) < 0.75 for dx in (-1, 0, 1) for dy in (-1, 0, 1)
                    for qx, qy in taken.get((x + dx, y + dy), ())):
-                return True                     # (carriageways side by side share theirs)
+                return True                     # (roadways side by side share theirs)
             if any(seg_dist(gx, gy, a, b) < w + 0.03 for a, b, w, _ in self.seg_index.get((x, y), ())) or \
                     any(seg_dist(gx, gy, a, b) < 0.08 for a, b in self.rail_index.get((x, y), ())):
                 return False
@@ -3675,7 +3675,7 @@ class CityRenderer:
                             math.hypot(qx - cx, qy - cy) < 1.3 for dx in (-1, 0, 1) for dy in (-1, 0, 1)
                             for qx, qy in crossings.get((int(cx) + dx, int(cy) + dy), ())):
                         continue                        # an unlit country road (deep in it, even the junctions)
-                    for sd in (side, -side):            # the other kerb if this one won't do
+                    for sd in (side, -side):            # the other curb if this one won't do
                         gx, gy = cx - uy * off * sd, cy + ux * off * sd
                         # (the arm reaches towards the road, as seen on screen)
                         if not self.over.hides(gx, gy, z) and \
@@ -3764,7 +3764,7 @@ class CityRenderer:
             nearest[ids[(x, y)]] = min(nearest[ids[(x, y)]], walk)
             order = walk + rng.random() * 1.6 if rng.random() > 0.06 else rng.random() * 11
             col = rng.randrange(len(CAR_COLORS))
-            # still the colour it was painted, and no road laid across it?
+            # still the color it was painted, and no road laid across it?
             # (the middle of a narrow bay may fall on its painted line)
             seen = s.get_at((sx, sy))[:3] == c and (c == BAY_LINE or max(abs(a - b) for a, b in zip(c, ASPHALT)) < 12)
             bays[ids[(x, y)]].append((order, sx, sy, col if seen else -1))
@@ -3827,7 +3827,7 @@ class CityRenderer:
         busy = beach_busy(self.data)
         brng = random.Random(self.name + "beach")
         n = self.n
-        sunners = []                         # (kind, gx, gy, colour number, threshold)
+        sunners = []                         # (kind, gx, gy, color number, threshold)
         for y in range(n):
             for x in range(n):
                 if self.t[y][x] != BEACH or busy[y, x] <= 0:
@@ -4345,10 +4345,10 @@ class City:
             return True
         return any(seg_dist(gx, gy, a, b) < w for a, b, w in self.cover_segs[c])
 
-    # light on towers: lobby, then the colours round the top
+    # light on towers: lobby, then the colors around the top
     # (none of them warm or white: that's what shop fronts look like)
     CROWNS = ((255, 214, 150), (70, 130, 255), (215, 70, 200), (50, 205, 170), (140, 90, 255))
-    # street light by kind of lamp: reach in px, colour (side street, street, main road, lantern, sports ground)
+    # street light by kind of lamp: reach in px, color (side street, street, main road, lantern, sports ground)
     LAMP_LIGHT = ((13, (255, 186, 104)), (17, (255, 192, 112)), (21, (244, 226, 196)), (11, (255, 206, 132)),
                   (76, (196, 208, 218)))
 
@@ -4362,7 +4362,7 @@ class City:
             h, _ = self.clock()
             evening = curve(h, ((0, .5), (2, .28), (4.5, .28), (7, .85), (9, 1), (17, 1), (22, 1), (23.9, .5)))
             rgb = pygame.surfarray.pixels3d(self.surface)
-            # one packed colour key, then cheap exact matches for the marker colours
+            # one packed color key, then cheap exact matches for the marker colors
             key = (rgb[..., 0].astype(np.uint32) << 16) | (rgb[..., 1].astype(np.uint32) << 8) | rgb[..., 2]
 
             signs = np.array([c[0] << 16 | c[1] << 8 | c[2] for c in (*NEON, SHOP_GLASS)], dtype=np.uint32)
@@ -4375,7 +4375,7 @@ class City:
 
             W, H = key.shape
             depth = self.depth
-            # 1: light falling on things, as a fraction (of 255) of their daytime colour
+            # 1: light falling on things, as a fraction (of 255) of their daytime color
             shine = np.zeros((W, H, 3), dtype=np.uint8)
             lamps = np.array(self.life.get("lamps") or np.zeros((0, 8)), dtype=np.int32).reshape(-1, 8)
             if not 16 <= h < 22.5:
@@ -4423,7 +4423,7 @@ class City:
                     self.uplight(shine, LANDMARK, (255, 188, 108))
                 if 17 <= h < 23:
                     self.uplight(shine, STADIUM, (196, 210, 235))
-            # shop windows spill onto the pavement
+            # shop windows spill onto the sidewalk
             sx, sy = where(SHOP_GLASS)
             if h >= 23.5 or h < 6:                      # most have closed
                 on = (sx // 24 * 7 + sy // 24 * 5) % 4 == 0
@@ -4443,7 +4443,7 @@ class City:
                 if not len(px) or (kind == 0 and h >= 1 and h < 6):
                     continue
                 c = np.array(self.CROWNS[kind])
-                # (down the wall from the top; up the wall and over the pavement from a lobby)
+                # (down the wall from the top; up the wall and over the sidewalk from a lobby)
                 for dy in (range(-7, 6) if kind == 0 else range(0, 22)):
                     k = 1 - abs(dy) / (8 if kind == 0 else 22)
                     qy = py + dy
@@ -4597,7 +4597,7 @@ def steam_pick(gx, gy):
 
 
 def tame(c, lo=46, hi=232):
-    """Mapped colours as the shading can show them: 'black' becomes dark glass or
+    """Mapped colors as the shading can show them: 'black' becomes dark glass or
     stone rather than a hole, pure white stops short of glare, neon calms down."""
     r, g, b = c[:3]
     lum = 0.3 * r + 0.59 * g + 0.11 * b
@@ -4644,7 +4644,7 @@ def on_battery():
         return False
 
 
-# neon signs are painted in these exact colours; at night the lights layer finds
+# neon signs are painted in these exact colors; at night the lights layer finds
 # them and makes them glow (so whatever stands in front hides the glow too)
 NEON = ((237, 73, 151), (73, 207, 231), (241, 203, 61), (121, 233, 107), (181, 97, 241))
 HOUSE_WINDOW = (57, 67, 85)
@@ -4726,7 +4726,7 @@ def season_for(lat, lon, when=None, climate=None, depth=None):
     return s
 
 
-SNOW_COVER = 0.02        # metres of snow lying before the ground turns white
+SNOW_COVER = 0.02        # meters of snow lying before the ground turns white
 
 
 def sun_elevation(lat, lon, when=None):
@@ -4758,7 +4758,7 @@ SKY_KEYS = (   # sun elevation -> multiply tint
 
 
 def sky(elev):
-    """(tint colour, night 0..1) for a solar elevation."""
+    """(tint color, night 0..1) for a solar elevation."""
     if elev >= SKY_KEYS[0][0]:
         tint = SKY_KEYS[0][1]
     elif elev <= SKY_KEYS[-1][0]:
@@ -4823,7 +4823,7 @@ _no_net_until = 0.0
 
 
 def snow_depth(name, lat, lon):
-    """Snow lying at a city now, in metres: from a weather report up to 12 h old, else
+    """Snow lying at a city now, in meters: from a weather report up to 12 h old, else
     asked for (briefly).  None when it can't be found out."""
     global _no_net_until
     try:
@@ -5384,7 +5384,7 @@ class GraphMover:
         self.t, self._from, self._ab = 0, None, None
 
     def rounded(self, L):
-        """Where we are, with bends taken as curves: (gx, gy, dx, dy) on the centre line."""
+        """Where we are, with bends taken as curves: (gx, gy, dx, dy) on the center line."""
         (ax, ay), (bx, by) = self.nodes[self.a], self.nodes[self.b]
         f = min(1.0, self.t / L)
         dx, dy = (bx - ax) / L, (by - ay) / L
@@ -5514,7 +5514,7 @@ class GraphTrain(GraphMover):
         self.cars = rng.randint(3, 6)
         self.color = rng.choice(((200, 200, 205), (210, 60, 50), (60, 110, 180), (230, 190, 60)))
         self.tram = (self.a, self.b) in city.tram_edges
-        if self.tram:                    # short, slower, one colour for the whole city
+        if self.tram:                    # short, slower, one color for the whole city
             self.cars, self.speed = 2, 1.1
             self.color = ((196, 52, 46), (52, 104, 176), (226, 178, 52), (56, 132, 92))[
                 int(abs(city.data["lat"] * 7 + city.data["lon"] * 3)) % 4]
@@ -5605,7 +5605,7 @@ class Train(Mover):
             self.trail = self.trail[-(self.cars * 8 + 2):]
 
 
-# length, beam (tiles; 1 tile = 20 m), hull height px, hull colour, deck colour
+# length, beam (tiles; 1 tile = 20 m), hull height px, hull color, deck color
 BOAT_SHAPE = {
     "ferry": (2.2, 0.5, 4, (40, 70, 140), (226, 228, 230)),
     "yacht": (1.1, 0.3, 3, (236, 236, 236), (190, 160, 120)),
@@ -5898,7 +5898,7 @@ class CanalBoat(Facing, Mover):
         self.route = None
 
     def gpos(self):
-        """Through the middle of each square, round the bends in a curve (half a
+        """Through the middle of each square, around the bends in a curve (half a
         square behind the square-by-square route)."""
         p, q, o = self.prev, self.cur, self.nxt
         a = ((p[0] + q[0]) / 2 + 0.5, (p[1] + q[1]) / 2 + 0.5)
@@ -6105,7 +6105,7 @@ def soft_spot(r, col, steps=4):
 @functools.lru_cache(maxsize=None)
 def beam_tables():
     """The light thrown on the road ahead of a car, for 48 directions on screen:
-    (pixel offsets from the car [48, n, 2], colours [48, n, 3]), padded with black."""
+    (pixel offsets from the car [48, n, 2], colors [48, n, 3]), padded with black."""
     import numpy as np
     R, dirs = 17, []
     for k in range(48):
@@ -6353,7 +6353,7 @@ class Saver:
             dist = math.hypot(pt[0] - far_from[0], pt[1] - far_from[1])
             if best is None or abs(dist - 700) < abs(best[0] - 700):
                 best = (dist, pt)
-        if best is None:                     # (tiny window or map): the centre always fits
+        if best is None:                     # (tiny window or map): the center always fits
             sx, sy = self.city.proj(n / 2, n / 2)
             return self.clamp((sx - self.vw / 2, sy - self.vh / 2))
         return best[1]
@@ -6710,7 +6710,7 @@ class Saver:
             for x0, ph, k in self.drops:
                 y = (ph * span + now * 26 * k) % span - 10
                 x = x0 + math.sin(now * 0.9 * k + ph * 20) * 6 + y * 0.12
-                if k > 1.17:         # a few nearer flakes: bigger, brighter, with a soft grey edge
+                if k > 1.17:         # a few nearer flakes: bigger, brighter, with a soft gray edge
                     view.fill(dim, (int(x) - 1, int(y), 4, 2))
                     view.fill(dim, (int(x), int(y) - 1, 2, 4))
                     view.fill(bright, (int(x), int(y), 2, 2))
@@ -6718,7 +6718,7 @@ class Saver:
                     view.set_at((int(x), int(y)), dim)
 
     def solid(self, size, col, slot=0):
-        """Cached solid-colour surface (for fast multiply/add blits)."""
+        """Cached solid-color surface (for fast multiply/add blits)."""
         key = (size, col)
         cache = self.__dict__.setdefault("_solids", {})
         c = cache.get(slot)
@@ -6909,7 +6909,7 @@ class Saver:
 
     def draw_surf(self, view, now, ix, iy):
         """Waves rolling in to the beach and foam at the waterline.  Each shore
-        point carries a few crests moving in along its normal; neighbouring
+        point carries a few crests moving in along its normal; neighboring
         points share the phase, so the crests read as long lines."""
         c = self.city
         sx, sy = c.surf_sx, c.surf_sy
@@ -7141,7 +7141,7 @@ class Saver:
             # seasonal light: pale, cool, hazy winter days; golden autumn; fresh spring
             mult, haze = SEASON_LIGHT.get(self.city.season, ((255, 255, 255), (0, 0, 0)))
             tint = tuple(a * b // 255 for a, b in zip(tint, mult))
-            if self.weather:       # overcast: flatter, greyer light
+            if self.weather:       # overcast: flatter, grayer light
                 tint = tuple(a * b // 255 for a, b in zip(tint, (196, 202, 214)))
             day = 1 - self.night
             self.haze = tuple(int(h * day) for h in haze)
@@ -7149,7 +7149,7 @@ class Saver:
                 self.tint = tint
                 ct = tuple(min(255, int(c * 1.15) + 12) for c in tint)   # clouds catch a bit more light
                 if self.weather:
-                    ct = tuple(int(c * 0.78) for c in ct)                # rain clouds: darker grey
+                    ct = tuple(int(c * 0.78) for c in ct)                # rain clouds: darker gray
                 for cl in self.clouds:
                     cl.lit = cl.sprite.copy()
                     if tint != (255, 255, 255):

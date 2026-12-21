@@ -10,7 +10,7 @@ Usage:
     fetch_cities.py --rebake        # re-bake from cached raw OSM data (no network)
     fetch_cities.py --add-rail-tunnels   # add railway tunnels to older raw caches
     fetch_cities.py --add-climate   # add climate records to cities fetched by older versions
-    fetch_cities.py --add-places    # add town / village centres to cities fetched by older versions
+    fetch_cities.py --add-places    # add town / village centers to cities fetched by older versions
     fetch_cities.py --check         # show per-city sanity metrics (bakes warn on big swings)
     fetch_cities.py "Name" lat lon  # fetch a single extra city
 """
@@ -37,7 +37,7 @@ UA = "city-scroller-screensaver/1.0"
 FORMAT = 2
 
 GRID = 128          # tiles per side
-TILE_M = 20.0       # metres per tile
+TILE_M = 20.0       # meters per tile
 SS = 4              # supersampling for rasterising areas
 
 # Tile codes (shared with the renderer)
@@ -141,13 +141,13 @@ def parse_num(v):
 
 # ---------------------------------------------------------------- download ---
 PLACE_KINDS = "city|town|village|hamlet|suburb|quarter|neighbourhood"
-# how far a settlement reaches from its centre point (metres) when the map gives no population
+# how far a settlement reaches from its center point (meters) when the map gives no population
 PLACE_REACH = {"city": 2000, "town": 900, "suburb": 600, "quarter": 400, "neighbourhood": 300,
                "village": 300, "hamlet": 120}
 
 
 def places_bbox(s, w, n, e, pad_m=3000):
-    """The map's box widened a few km: a town centred just outside still reaches in."""
+    """The map's box widened a few km: a town centered just outside still reaches in."""
     dlat = pad_m / 111320.0
     dlon = pad_m / (111320.0 * math.cos(math.radians((s + n) / 2)))
     return f"{s - dlat},{w - dlon},{n + dlat},{e + dlon}"
@@ -971,7 +971,7 @@ def bake(osm, bbox, lat, climate=None):
                     tun_pts[k].add(pkey(p))
                 else:
                     vis_cnt[k][pkey(p)] = vis_cnt[k].get(pkey(p), 0) + 1
-    # a street that dips under a bridge or through a building for a few metres is no
+    # a street that dips under a bridge or through a building for a few meters is no
     # tunnel: keep it an ordinary street (cars are hidden while they're underneath)
     ground = []
     for tags, rings, _h, geoms in ways:
@@ -1079,7 +1079,7 @@ def bake(osm, bbox, lat, climate=None):
                     covered.add((int(x), int(y)))
                     continue      # keep the road / station above the tracks
                 if grid[y, x] == ROAD:
-                    continue      # level crossing: keep the road
+                    continue      # railroad crossing: keep the road
                 base = grid[y, x]
                 if base in (WATER, POOL) and not br:
                     continue
@@ -1088,7 +1088,7 @@ def bake(osm, bbox, lat, climate=None):
                 aux[y, x] = BRIDGE_FLAG if (br and over_water) else 0     # (the next track keeps it)
                 bids[y, x] = 0
 
-    # tunnel mouths clear of what crosses above them, and level with their neighbours:
+    # tunnel mouths clear of what crosses above them, and level with their neighbors:
     # shorten the way in, back along its line (never past a junction)
     half = {1: 0.24, 2: 0.32, 3: 0.44}
     vis_xy = {}
@@ -1169,7 +1169,7 @@ def bake(osm, bbox, lat, climate=None):
                 across = abs(-(r[0] - o[0]) * o[3] + (r[1] - o[1]) * o[2])
                 both = half[r[5]] + half[o[5]] if r[4] == "road" else 0.4
                 if 0.1 < along < 3 and across < both + 0.3:
-                    shorten(r, along)            # r reaches further in than its neighbour
+                    shorten(r, along)            # r reaches further in than its neighbor
 
     # the lesser ways, drawn but never driven: [kind, points], kind 0 footpath or
     # steps, 1 farm or forest track, 2 service lane (+4: on a bridge)
@@ -1349,8 +1349,8 @@ def bake(osm, bbox, lat, climate=None):
                         gx, gy = x0 + (x1 - x0) * t, y0 + (y1 - y0) * t
                         if inside(gx, gy):
                             objects.append(["tree", round(gx, 2), round(gy, 2), 0])
-    # a fountain mapped at the kerb can fall inside the drawn street: out onto the
-    # pavement beside it, or gone if there is no room there
+    # a fountain mapped at the curb can fall inside the drawn street: out onto the
+    # sidewalk beside it, or gone if there is no room there
     road_w = {1: 0.24, 2: 0.32, 3: 0.44}
     by_tile = {}
     for rc, pts in road_lines:
@@ -1573,7 +1573,7 @@ out geom qt;"""
 
 
 def add_places():
-    """Fetch town / village centre points for raw caches made before they were part
+    """Fetch town / village center points for raw caches made before they were part
     of the download; then --rebake."""
     for raw in sorted(os.listdir(RAW_DIR)):
         path = os.path.join(RAW_DIR, raw)
@@ -1693,7 +1693,7 @@ def add_missing_homes(ways, grid, bids, cover, buildings, line_tiles, tproj):
 def add_settlements(places, grid, aux, bids, cover, buildings):
     """Towns and villages whose streets are mapped but whose buildings mostly aren't
     (much of South America, Africa and Asia): line the streets near each settlement's
-    centre with made-up houses, thinning out towards its edge, and some shops on the
+    center with made-up houses, thinning out towards its edge, and some shops on the
     main roads near the middle.  Only where next to nothing is mapped round about,
     so a well-mapped city is left exactly as the map has it."""
     if not places:
@@ -1710,7 +1710,7 @@ def add_settlements(places, grid, aux, bids, cover, buildings):
         return c[9:, 9:] - c[:-9, 9:] - c[9:, :-9] + c[:-9, :-9]
     mapped = box(built)
     streets = box(road & (rc < 3))
-    # and across the half kilometre round about: a well-mapped town has plenty of
+    # and across the half kilometer around: a well-mapped town has plenty of
     # buildings for its streets (0.25-1 building tiles a street tile); one whose
     # buildings nobody has traced has next to none
     def wide(a, k=12):
@@ -1720,7 +1720,7 @@ def add_settlements(places, grid, aux, bids, cover, buildings):
     untraced = wide(built) < 0.1 * np.maximum(wide(road), 1)
     untraced &= box(np.isin(grid, (PARK, FOREST, PITCH, CEMETERY))) < 20   # not a drive through a park
     ys, xs = np.mgrid[0:size, 0:size]
-    reach = np.zeros((size, size))          # 1 at a centre, 0 at the settlement's edge
+    reach = np.zeros((size, size))          # 1 at a center, 0 at the settlement's edge
     core = np.zeros((size, size), bool)
     for gx, gy, r, kind, _name in places:
         d = np.hypot(xs + 0.5 - gx, ys + 0.5 - gy) / max(r, 1)
@@ -1730,7 +1730,7 @@ def add_settlements(places, grid, aux, bids, cover, buildings):
     if not reach.any():
         return
     open_ground = np.isin(grid, (GRASS, LU_RES, LU_COM, LU_IND))
-    side = np.zeros((size, size), bool)        # next to a street (not a motorway)
+    side = np.zeros((size, size), bool)        # next to a street (not a freeway)
     main = np.zeros((size, size), bool)        # next to a main road
     for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
         sh = lambda a: np.roll(np.roll(a, dy, 0), dx, 1)

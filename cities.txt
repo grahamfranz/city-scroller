@@ -1,4 +1,4 @@
-# name, latitude, longitude  (centre of a ~2.5 km square)
+# name, latitude, longitude  (center of a ~2.5 km square)
 New York - Midtown, 40.7549, -73.9840
 Chicago - The Loop, 41.8819, -87.6278
 San Francisco, 37.7946, -122.4020

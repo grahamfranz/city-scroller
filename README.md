@@ -6,12 +6,12 @@ A screensaver that drifts over pixel-art maps of real cities, drawn from OpenStr
 and lit for the actual time, season and weather in each place.
 
 - **Real maps.** Streets, railways, water, parks and every mapped building, with real
-  heights and colours where OpenStreetMap has them.
+  heights and colors where OpenStreetMap has them.
 - **Right now, over there.** Daylight and dusk follow the sun, and rain, fog and snow
   follow the current weather.
 - **Things going on.** Traffic, trains, ferries and boats, grazing cattle, fountains, busy
-  beaches, birds, and the odd hot-air balloon.
-- **Proper nights.** Street lamps, headlights, floodlit landmarks and reflections in the
+  beaches, birds, and now and then a hot-air balloon.
+- **Lively nights.** Street lamps, headlights, floodlit landmarks and reflections in the
   water, with fewer lit windows as it gets late.
 - **Anywhere you like.** Add any place by name and coordinates.
 
@@ -39,9 +39,9 @@ folder, so leave it where it is. The map server is often busy: fetching retries 
 
 ### Plain xscreensaver
 
-The installer is only tested with XFCE. With xscreensaver itself, run the installer anyway
-(it puts the program where xscreensaver looks for hacks), then add this line to the
-`programs:` list in `~/.xscreensaver` and pick "City Scroller" in `xscreensaver-settings`:
+The installer puts the program where xscreensaver looks for hacks, so the same install
+works there too (only tested with XFCE). Add this line to the `programs:` list in
+`~/.xscreensaver` and pick "City Scroller" in `xscreensaver-settings`:
 
 ```
   "City Scroller"   /usr/libexec/xscreensaver/city-scroller   \n\
@@ -73,8 +73,8 @@ To make calm mode permanent, put `{"calm": true}` in `~/.config/city-scroller/se
 
 The map, daylight, weather and snow cover are real. Traffic, parked cars, beach crowds and
 cattle are estimates based on the surroundings, the climate and the local time. Missing
-building heights are filled in from the neighbours, and housing areas that have streets on the
-map but no buildings yet get made-up homes.
+building heights are filled in from the buildings around them, and housing areas that have
+streets on the map but no buildings yet get made-up homes.
 
 ## Known limits
 
