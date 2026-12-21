@@ -4616,7 +4616,7 @@ SETTINGS = os.path.expanduser("~/.config/city-scroller/settings.json")
 
 
 def load_settings():
-    """Optional settings file, e.g. {"calm": true}."""
+    """Optional settings file, e.g. {"calm": true, "scale": 3}."""
     try:
         with open(SETTINGS) as f:
             v = json.load(f)
@@ -7262,7 +7262,8 @@ class Saver:
 
 def main():
     args = sys.argv[1:]
-    Saver.calm = "--calm" in args or load_settings().get("calm", False)
+    settings = load_settings()
+    Saver.calm = "--calm" in args or settings.get("calm") is True
     if "--prerender" in args:
         pygame.init()
         pygame.display.set_mode((1, 1), pygame.HIDDEN)
@@ -7314,7 +7315,9 @@ def main():
             pygame.image.save(sv.city.surface, out.replace(".png", "-full.png"))
         return
 
-    scale = 2
+    scale = settings.get("scale", 2)                 # pixel size: 1 fine .. 4 chunky
+    if not isinstance(scale, int) or isinstance(scale, bool) or not 1 <= scale <= 4:
+        scale = 2
     for a in args:
         if a.startswith("--scale="):
             scale = int(a.split("=")[1])

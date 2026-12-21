@@ -57,17 +57,32 @@ Each map covers about 2.5 km around the point you give. To keep a list, add line
 `cities.txt`, or to `~/.config/city-scroller/cities.txt` for places you'd rather not
 commit, and run `./fetch_cities.py`.
 
-## Options
+## Settings
+
+The screensaver reads `~/.config/city-scroller/settings.json`, if it exists:
+
+```json
+{"calm": true, "scale": 3}
+```
+
+| Setting | Effect |
+|---|---|
+| `"calm": true` | Just the city, slowly: no people, birds, aircraft, sirens or fireflies, nothing flashing, half the traffic, few boats, softer rain and neon |
+| `"scale": 3` | Pixel size, 1 to 4 (default 2). Bigger means chunkier pixels and less of the map on screen |
+
+Changes apply the next time the screensaver starts. The small preview in the settings
+dialog always uses scale 1.
+
+## Running it by hand
+
+`./cityscroller.py` also takes these options in a terminal:
 
 | Option | Effect |
 |---|---|
-| `--fullscreen` | Fill the screen |
-| `--scale=3` | Chunkier pixels |
-| `--calm` | Just the city, slowly: no people, birds, aircraft, sirens or fireflies, nothing flashing, half the traffic, few boats, softer rain and neon |
-| `--prerender` | Draw every map ahead of time |
+| `--fullscreen` | Fill the screen instead of a window |
+| `--calm`, `--scale=3` | Same as the settings above, for this run only |
+| `--prerender` | Draw every map ahead of time, so none take a few seconds to appear later |
 | `--snapshot out.png Amsterdam` | Save one frame; add `--sun=-12`, `--hour=8`, `--season=autumn` or `--weather=rain` to set the scene |
-
-To make calm mode permanent, put `{"calm": true}` in `~/.config/city-scroller/settings.json`.
 
 ## What's real and what's guessed
 
