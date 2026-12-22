@@ -43,7 +43,7 @@ import pygame  # noqa: E402
 
 DATA_DIR = os.path.expanduser("~/.local/share/city-scroller/cities")
 CACHE_DIR = os.path.expanduser("~/.cache/city-scroller")
-RENDER_VERSION = 61
+RENDER_VERSION = 62
 
 TW, TH = 32, 16          # tile diamond size in base pixels
 HW, HH = TW // 2, TH // 2
@@ -1198,6 +1198,35 @@ class CityRenderer:
 
     PATH_SKIP = {WATER, POOL, PLAZA, PARKING, PIER} | BUILDING
 
+    def span_water(self, pts):
+        """A footbridge stretched to the banks: the water is drawn in whole 20 m tiles, so a
+        short bridge over a narrow canal would stop partway across.  Each end that lies on
+        the water carries on the same way until it reaches land, if land is near."""
+        n = self.n
+        wet = lambda q: 0 <= q[0] < n and 0 <= q[1] < n and self.t[int(q[1])][int(q[0])] in (WATER, POOL)
+
+        def reach(end, inner):
+            if not wet(end):
+                return end
+            dx, dy = end[0] - inner[0], end[1] - inner[1]
+            L = math.hypot(dx, dy)
+            if L < 1e-6:
+                return end
+            dx, dy = dx / L, dy / L
+            for i in range(1, 31):                       # up to 1.5 tiles
+                q = (end[0] + dx * 0.05 * i, end[1] + dy * 0.05 * i)
+                if not (0 <= q[0] < n and 0 <= q[1] < n):
+                    return end
+                if not wet(q):
+                    return (end[0] + dx * (0.05 * i + 0.1), end[1] + dy * (0.05 * i + 0.1))
+            return end                                   # open water: leave it as mapped
+        pts = [tuple(q) for q in pts]
+        if len(pts) < 2:
+            return pts
+        pts[0] = reach(pts[0], pts[1])
+        pts[-1] = reach(pts[-1], pts[-2])
+        return pts
+
     def path_runs(self, pts, kind):
         """The stretches of a footpath, track or lane worth drawing: not on a building,
         paved square or the water (unless on a bridge), and not a sidewalk or verge
@@ -1231,7 +1260,7 @@ class CityRenderer:
                     cur = []
         if cur:
             runs.append(cur)
-        return [r for r in runs if math.dist(r[0], r[-1]) > 0.3 or len(r) > 2]
+        return [r for r in runs if math.dist(r[0], r[-1]) > 0.3 or len(r) > 2 or bridge]
 
     FOOTBRIDGE_C = (166, 158, 144)
 
@@ -1286,6 +1315,8 @@ class CityRenderer:
             for kind, pts in lines:
                 if kind & 3 != want:
                     continue
+                if kind & 4:
+                    pts = self.span_water(pts)
                 for run in self.path_runs(pts, kind):
                     if want == 2:
                         self.ribbon(s, run, 0.13, ASPHALT)
