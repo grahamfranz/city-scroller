@@ -43,7 +43,7 @@ import pygame  # noqa: E402
 
 DATA_DIR = os.path.expanduser("~/.local/share/city-scroller/cities")
 CACHE_DIR = os.path.expanduser("~/.cache/city-scroller")
-RENDER_VERSION = 65
+RENDER_VERSION = 66
 
 TW, TH = 32, 16          # tile diamond size in base pixels
 HW, HH = TW // 2, TH // 2
@@ -1402,6 +1402,78 @@ class CityRenderer:
                     else:
                         pygame.draw.lines(s, path_c, False, [self.p(*q) for q in run])
 
+    def medians(self):
+        """Grass strips between the two halves of a divided road (two one-ways side by
+        side, running opposite ways), outside dense city centers, where the map has
+        nothing else there: ([grid-coord quads], [tree spots])."""
+        if getattr(self, "_medians", None) is not None:
+            return self._medians
+        roads, road_meta = self.flat_roads()
+        if getattr(self, "_busy", None) is None:
+            self._busy = built_up(self.data)
+        busy, n = self._busy, self.n
+        segs, index = [], {}
+        for (rc, pts), (ow, _l) in zip(roads, road_meta):
+            if not ow:
+                continue
+            for a, b in zip(pts, pts[1:]):
+                L = math.dist(a, b)
+                if L < 1e-6:
+                    continue
+                k = len(segs)
+                segs.append((a, b, ((b[0] - a[0]) / L, (b[1] - a[1]) / L), ROAD_W[rc]))
+                for x in range(int(min(a[0], b[0])) - 1, int(max(a[0], b[0])) + 2):
+                    for y in range(int(min(a[1], b[1])) - 1, int(max(a[1], b[1])) + 2):
+                        index.setdefault((x, y), []).append(k)
+        quads, trees = [], []
+        rng = random.Random(self.name + "medians")
+        ok_under = (ROAD, GRASS, LU_RES, LU_COM, LU_IND, HIGHWAY)
+        for (rc, pts), (ow, _l) in zip(roads, road_meta):
+            if not ow:
+                continue
+            wa = ROAD_W[rc]
+            prev = None
+            for a, b in zip(pts, pts[1:]):
+                L = math.dist(a, b)
+                if L < 1e-6:
+                    prev = None
+                    continue
+                d = ((b[0] - a[0]) / L, (b[1] - a[1]) / L)
+                steps = max(1, int(L / 0.25))
+                for i in range(steps + 1):
+                    f = i / steps
+                    P = (a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f)
+                    best = None
+                    for k in index.get((int(P[0]), int(P[1])), ()):
+                        qa, qb, e, wb = segs[k]
+                        if d[0] * e[0] + d[1] * e[1] > -0.9:
+                            continue
+                        vx, vy = qb[0] - qa[0], qb[1] - qa[1]
+                        t = max(0.0, min(1.0, ((P[0] - qa[0]) * vx + (P[1] - qa[1]) * vy) / (vx * vx + vy * vy)))
+                        Q = (qa[0] + vx * t, qa[1] + vy * t)
+                        sep = math.dist(P, Q)
+                        gap = sep - wa - wb
+                        if 0.1 < gap < 1.6 and (best is None or sep < best[0]):
+                            best = (sep, Q, wb, gap)
+                    cur = None
+                    if best:
+                        sep, Q, wb, gap = best
+                        mx, my = (P[0] + Q[0]) / 2, (P[1] + Q[1]) / 2
+                        ix, iy = int(mx), int(my)
+                        if 0 <= ix < n and 0 <= iy < n and busy[iy, ix] < 0.6 and \
+                                self.t[iy][ix] in ok_under and not self.is_bridge(ix, iy):
+                            ux, uy = (Q[0] - P[0]) / sep, (Q[1] - P[1]) / sep
+                            ia = (P[0] + ux * (wa + 0.04), P[1] + uy * (wa + 0.04))
+                            ib = (Q[0] - ux * (wb + 0.04), Q[1] - uy * (wb + 0.04))
+                            cur = (ia, ib, Q, gap, (mx, my))
+                    if cur and prev and math.dist(cur[2], prev[2]) < 0.5:
+                        quads.append([prev[0], cur[0], cur[1], prev[1]])
+                        if cur[3] > 0.45 and rng.random() < 0.12:
+                            trees.append(cur[4])
+                    prev = cur
+        self._medians = (quads, trees)
+        return self._medians
+
     def draw_network(self, s):
         roads, road_meta = self.flat_roads()
         up = self.over.zn
@@ -1418,6 +1490,9 @@ class CityRenderer:
             if rc < 3:
                 for run in self.runs(pts, False):          # no sidewalks out in the country
                     self.ribbon(s, run, ROAD_W[rc] + 0.12, SIDEWALK)
+        grass = DRY_C[self.dry][0] if self.dry else mix(PARK_C[0], GRASS_C[0], 0.5)   # (sand or dry grass in deserts)
+        for q in self.medians()[0]:            # grass between the halves of divided roads
+            pygame.draw.polygon(s, grass, [self.p(x, y) for x, y in q])
         for rc, pts in sorted(roads, key=lambda r: r[0]):
             self.ribbon(s, pts, ROAD_W[rc], ASPHALT_HW if rc == 3 else ASPHALT)
         self.street_tracks(s)
@@ -3528,8 +3603,8 @@ class CityRenderer:
         rng = self.rng
         if kind == "tree":
             sx, sy = p(gx, gy)
-            if self.tile(int(gx), int(gy)) not in (GRASS, PARK, FOREST, LU_RES, RES, CEMETERY, FARM,
-                                                    PITCH, BEACH):
+            if not hm and self.tile(int(gx), int(gy)) not in (GRASS, PARK, FOREST, LU_RES, RES,
+                                                              CEMETERY, FARM, PITCH, BEACH):
                 # a street tree: in its square of soil, edged with stone, not straight out of the paving
                 x0, y0 = int(sx), int(sy)
                 edge = (168, 166, 158)
@@ -3939,6 +4014,9 @@ class CityRenderer:
                 tree_count[key] = tree_count.get(key, 0) + 1
                 o = ["tree", pos[0], pos[1], 0]
             per_tile.setdefault((int(o[1]), int(o[2])), []).append(o)
+        if self.road_lines:
+            for gx, gy in self.medians()[1]:        # a tree now and then on a wide median
+                per_tile.setdefault((int(gx), int(gy)), []).append(["tree", gx, gy, 1])
         # beach life on dry sand: lifeguard towers here, umbrellas and towels listed for later
         busy = beach_busy(self.data)
         brng = random.Random(self.name + "beach")
