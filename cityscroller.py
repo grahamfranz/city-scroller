@@ -43,7 +43,7 @@ import pygame  # noqa: E402
 
 DATA_DIR = os.path.expanduser("~/.local/share/city-scroller/cities")
 CACHE_DIR = os.path.expanduser("~/.cache/city-scroller")
-RENDER_VERSION = 69
+RENDER_VERSION = 70
 
 TW, TH = 32, 16          # tile diamond size in base pixels
 HW, HH = TW // 2, TH // 2
@@ -929,7 +929,9 @@ class CityRenderer:
     def wood_tree(self, s, sx, sy, x, y):
         """One tree of a wood: pine or leafy as the map says, else by climate."""
         k, r = self.auxv(x, y), self.rng.random()
-        pine = k == WOOD_CONIFER or (k == WOOD_MIXED and r < 0.5) or (k == 0 and r < self.pines)
+        # ("mixed" in a warm climate is mostly a mix of broadleaved trees: few pines)
+        pine = k == WOOD_CONIFER or (k == WOOD_MIXED and r < (0.04 if self.mild else 0.5)) or \
+            (k == 0 and r < self.pines)
         if pine and not (self.palms and self.palm_rng.random() < self.palm_chance(x, y)):
             return self.conifer(s, sx, sy)
         return self.tree(s, sx, sy, 1.1, dark=True, tile=(x, y),
