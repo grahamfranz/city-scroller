@@ -57,6 +57,15 @@ Each map covers about 2.5 km around the point you give. To keep a list, add line
 `cities.txt`, or to `~/.config/city-scroller/cities.txt` for places you'd rather not
 commit, and run `./fetch_cities.py`.
 
+Fetching only downloads map data: one file per place in `~/.local/share/city-scroller/cities/`
+(the raw downloads are kept in `~/.cache/city-scroller/osm/`). The screensaver draws each map
+the first time it shows it and keeps the picture in `~/.cache/city-scroller/`. To see one
+yourself, run `./cityscroller.py --snapshot portland.png Portland`; add `--full` to also save
+the whole map.
+
+How full a map looks depends on OpenStreetMap: in some towns and suburbs few buildings have
+been mapped yet, and the map will show roads with little between them.
+
 ## Settings
 
 The screensaver reads `~/.config/city-scroller/settings.json`, if it exists:
