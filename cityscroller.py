@@ -4825,6 +4825,17 @@ class City:
     def is_water(self, x, y):
         return 0 <= x < self.n and 0 <= y < self.n and self.tiles[y][x] == WATER
 
+    def open_in_front(self, x, y):
+        """No building in the next two tiles towards the viewer: nothing there that
+        should hide a car up on a deck."""
+        memo = self.__dict__.setdefault("_open_front", {})
+        k = (x, y)
+        if k not in memo:
+            n, t = self.n, self.tiles
+            memo[k] = not any(0 <= x + dx < n and 0 <= y + dy < n and t[y + dy][x + dx] in BUILDING
+                              for dx, dy in ((1, 0), (0, 1), (1, 1), (2, 0), (0, 2), (2, 1), (1, 2)))
+        return memo[k]
+
     def bridge(self, x, y):
         return (x, y) in self.roads and self.aux[y][x] & BRIDGE_FLAG or \
             (x, y) in self.rails and self.aux[y][x] & BRIDGE_FLAG
@@ -5769,18 +5780,24 @@ class GraphMover:
         self.shade = 0.0 if d >= ramp else ((ramp - d) / ramp) ** 1.3 * 0.9
         over = self.city.over
         up = over.z((ax, ay), (bx, by), f, self.net_kind == "rail")
+        self.up = up
         z += up
         self.hidden = d < self.HIDE * ramp or (self.city.under_cover(gx, gy) if self.net_kind == "rail" else self.city.under_building(gx, gy)) or \
             over.hides(gx, gy, up) or (self.net_kind == "rail" and over.under_flat(gx, gy, (ax, ay), (bx, by)))
         return self.city.proj(gx, gy, z), (dx, dy)
 
     hidden = False
+    up = 0.0         # height of the deck we're on, if raised
     shade = 0.0      # how far into a tunnel cutting's shadow
     RAMP = 1.3       # length of the darkened ramp at each mouth (tiles)
     HIDE = 0.46      # gone this far short of the mouth, as a share of the ramp
 
     def depth_limit(self):
-        return int(self.g[0]) + int(self.g[1]) + 1
+        x, y = int(self.g[0]), int(self.g[1])
+        # on a bridge or raised road the parapet of the next stretch stands just in
+        # front: a car would blink out behind each piece of it, so let it show over that
+        raised = self.up > 0 or self.city.bridge(int(self.g[0]), int(self.g[1]))
+        return x + y + (3 if raised and self.city.open_in_front(x, y) else 1)
 
 
 GAP = 0.34        # tiles between cars in a queue, front to front
