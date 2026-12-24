@@ -43,7 +43,7 @@ import pygame  # noqa: E402
 
 DATA_DIR = os.path.expanduser("~/.local/share/city-scroller/cities")
 CACHE_DIR = os.path.expanduser("~/.cache/city-scroller")
-RENDER_VERSION = 67
+RENDER_VERSION = 68
 
 TW, TH = 32, 16          # tile diamond size in base pixels
 HW, HH = TW // 2, TH // 2
@@ -3609,8 +3609,19 @@ class CityRenderer:
                 x0, y0 = int(sx), int(sy)
                 edge = (196, 194, 186)
                 soil = (214, 218, 224) if self.season == "snow" else (58, 46, 38)
-                pygame.draw.polygon(s, edge, [(x0 - 5, y0), (x0, y0 - 3), (x0 + 5, y0), (x0, y0 + 3)])
-                pygame.draw.polygon(s, soil, [(x0 - 4, y0), (x0, y0 - 2), (x0 + 4, y0), (x0, y0 + 2)])
+                # pixel by pixel, stopping at the curb: no soil out in the roadway
+                segs = self.seg_index.get((int(gx), int(gy)), ()) if self.road_lines else ()
+                ox, oy = self.p.ox, self.p.oy
+                for py in range(-3, 4):
+                    for px in range(-5, 6):
+                        r = abs(px) / 5 + abs(py) / 3
+                        if r > 1:
+                            continue
+                        u, v = (x0 + px - ox) / HW, (y0 + py - oy) / HH
+                        qx, qy = (u + v) / 2, (v - u) / 2
+                        if any(seg_dist(qx, qy, sa, sb) < w + 0.01 for sa, sb, w, _rc in segs):
+                            continue
+                        s.set_at((x0 + px, y0 + py), soil if abs(px) / 4 + abs(py) / 2 <= 1 else edge)
             self.tree(s, sx, sy, 0.85, tile=(int(gx), int(gy)))
             return
         if kind == "fountain":
