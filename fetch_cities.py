@@ -47,6 +47,8 @@ SS = 4              # supersampling for rasterising areas
 
 # kinds of field (aux of a FARM tile = kind * 256 + parcel number)
 ROWS, RICE, ORCHARD, VINES, CROP_UNKNOWN, PASTURE = range(6)
+# kind of FOREST tile (aux): as mapped, or 0 when the map doesn't say
+WOOD_CONIFER, WOOD_LEAFY, WOOD_MIXED, WOOD_MARSH, WOOD_SWAMP = range(1, 6)
 
 # aux values
 SPORT = {"soccer": 1, "american_football": 1, "rugby_union": 1, "rugby_league": 1,
@@ -622,8 +624,11 @@ def bake(osm, bbox, lat, climate=None):
                 tags.get("surface") in ("gravel", "stone", "stones", "pebbles", "pebblestone", "shingle",
                                         "rock", "rocks", "cobblestone", "sett", "mud")
             return 3, BEACH, int(quiet)
-        if nat in ("wood", "scrub", "heath", "wetland") or lu == "forest":
-            return 2, FOREST, 0
+        if nat == "wetland":
+            # open wet ground with reeds, or wooded swamp
+            return 2, FOREST, WOOD_SWAMP if tags.get("wetland") in ("swamp", "mangrove") else WOOD_MARSH
+        if nat in ("wood", "scrub", "heath") or lu == "forest":
+            return 2, FOREST, wood_kind(tags)
         if lu in ("meadow", "animal_keeping") or lu == "farmland" and \
                 (tags.get("farmland") == "pasture" or tags.get("animal")):
             return 2, FARM, PASTURE          # (back to plain grass below if it isn't farm country)
@@ -901,6 +906,9 @@ def bake(osm, bbox, lat, climate=None):
             t = base
             if base in (PITCH, FARM, BEACH):
                 aux[y, x] = np.bincount(aux_b[y, x]).argmax()
+            elif base == FOREST:            # (the kind of wood, among the wood here only)
+                sub = aux_b[y, x][cls_b[y, x] == FOREST]
+                aux[y, x] = np.bincount(sub).argmax() if sub.size else 0
             bc = np.bincount(bld_b[y, x], minlength=6)
             cover[y, x] = bc[1:].sum() / (SS * SS)
             ids = bid_b[y, x][bid_b[y, x] > 0]
@@ -1774,12 +1782,26 @@ def add_settlements(places, grid, aux, bids, cover, buildings):
     return added
 
 
+def wood_kind(tags):
+    """Forest aux: what kind of trees, where the map says (leaf_type, leaf_cycle)."""
+    lt, lc = tags.get("leaf_type", ""), tags.get("leaf_cycle", "")
+    if lt == "needleleaved" or lc == "evergreen" and lt != "broadleaved":
+        return WOOD_CONIFER
+    if lt == "broadleaved" or lc == "deciduous":
+        return WOOD_LEAFY
+    if lt == "mixed" or lc == "mixed":
+        return WOOD_MIXED
+    return 0
+
+
 def rebake_all():
     """Re-run the baking step from cached raw OSM data (no network)."""
     for raw in sorted(os.listdir(RAW_DIR)):
         with open(os.path.join(RAW_DIR, raw)) as f:
             r = json.load(f)
         fn = os.path.join(DATA_DIR, raw)
+        if not os.path.exists(fn):
+            continue                    # (a place that was taken out of the rotation)
         if "name" not in r:
             with open(fn) as f:
                 meta = json.load(f)

@@ -43,7 +43,7 @@ import pygame  # noqa: E402
 
 DATA_DIR = os.path.expanduser("~/.local/share/city-scroller/cities")
 CACHE_DIR = os.path.expanduser("~/.cache/city-scroller")
-RENDER_VERSION = 63
+RENDER_VERSION = 64
 
 TW, TH = 32, 16          # tile diamond size in base pixels
 HW, HH = TW // 2, TH // 2
@@ -83,6 +83,7 @@ LUIND_C = (140, 124, 96)
 DIRT = (118, 88, 58)
 DIRT_D = (84, 62, 42)
 WATER_C = (40, 92, 168)
+MARSH_C = [(90, 120, 70), (84, 114, 68)]       # wet ground
 WATER_L = (70, 128, 200)
 SAND = (214, 196, 140)
 ASPHALT = (74, 74, 78)
@@ -637,6 +638,8 @@ def level_px(lv):
 
 
 PASTURE = 5                 # kind of FARM tile (aux // 256) with cattle on it
+# kind of FOREST tile (aux): as mapped, or 0 when the map doesn't say
+WOOD_CONIFER, WOOD_LEAFY, WOOD_MIXED, WOOD_MARSH, WOOD_SWAMP = range(1, 6)
 
 
 def box_sum(a, r):
@@ -776,6 +779,11 @@ class CityRenderer:
                       0.15 if low >= 15 else 0.06 if low >= 11 else 0.0)
         self.palm_rng = random.Random(self.name + "palms")
         self.dry = cl.get("dry", 0) if self.season != "snow" else 0     # 1 parched, 2 desert
+        # woods the map says nothing about: green all year where winters are mild,
+        # otherwise mostly leafy trees that go bare, with more pines the further north
+        lat = abs(data.get("lat", 45))
+        self.mild = low >= 8 if cl else lat < 31
+        self.pines = 0.05 if self.mild else 0.7 if lat >= 58 else 0.45 if lat >= 50 else 0.2
         self.emitters = []          # (gx, gy, z px, depth limit, mapped) of roof vents / chimneys
         self.spaces = []            # parking spaces (sx, sy, gx, gy)
         self.life = {}              # what City puts on the map when it loads: cars, beach things
@@ -906,14 +914,75 @@ class CityRenderer:
         pygame.draw.line(s, leaf, (tx, ty), (tx, ty - 3))
         s.set_at((tx, ty), dark)
 
-    def tree(self, s, sx, sy, big=1.0, dark=False, tile=None):
+    def wood_tree(self, s, sx, sy, x, y):
+        """One tree of a wood: pine or leafy as the map says, else by climate."""
+        k, r = self.auxv(x, y), self.rng.random()
+        pine = k == WOOD_CONIFER or (k == WOOD_MIXED and r < 0.5) or (k == 0 and r < self.pines)
+        if pine and not (self.palms and self.palm_rng.random() < self.palm_chance(x, y)):
+            return self.conifer(s, sx, sy)
+        return self.tree(s, sx, sy, 1.1, dark=True, tile=(x, y),
+                         evergreen=self.mild and k != WOOD_LEAFY or k == WOOD_CONIFER)
+
+    def conifer(self, s, sx, sy, big=1.1):
+        """A pointed evergreen: a narrow cone in tiers, darker on the shaded side."""
+        rng = self.rng
+        sx, sy = int(sx), int(sy)
+        h = int(7 * big + rng.random() * 4)
+        w = 2 + (rng.random() < 0.5 * big)
+        base = mix((26, 74, 44), (44, 92, 52), rng.random())
+        pygame.draw.line(s, (84, 60, 40), (sx, sy), (sx, sy - 1))
+        top, foot = sy - 1 - h, sy - 1
+        pygame.draw.polygon(s, base, [(sx - w, foot), (sx + w, foot), (sx, top)])
+        pygame.draw.polygon(s, shade(base, 0.68), [(sx, foot), (sx + w, foot), (sx, top)])
+        for k in (1, 2):                                    # tiers of branches
+            ty = foot - k * h // 3
+            hw = max(1, w - k + 1)
+            s.fill(shade(base, 0.55), (sx - hw, ty, 2 * hw + 1, 1))
+            s.set_at((sx - hw, ty - 1), shade(base, 1.3))
+        s.set_at((sx - 1, top + 2), shade(base, 1.35))
+        if self.season == "snow":
+            for k in (0, 1, 2):
+                ty = foot - k * h // 3 - 1
+                s.fill((236, 240, 246), (sx - max(1, w - k), ty, max(1, w - k), 1))
+            s.set_at((sx, top), (236, 240, 246))
+
+    def marsh(self, s, x, y, swamp):
+        """Wet ground: still pools, reeds (straw-colored out of summer), and in a
+        swamp a few trees standing in the water."""
+        rng, p, season = self.rng, self.p, self.season
+        for _ in range(rng.choice((0, 0, 0, 1, 1, 2))):
+            sx, sy = p(x + rng.uniform(0.3, 0.7), y + rng.uniform(0.3, 0.7))
+            w = rng.randint(5, 9)
+            col = (196, 206, 214) if season == "snow" else (52, 96, 128)
+            pygame.draw.ellipse(s, col, (int(sx) - w // 2, int(sy) - 1, w, 3))
+            if season != "snow":
+                s.set_at((int(sx) - w // 4, int(sy)), (96, 140, 170))
+        green = season in ("spring", "summer") or self.mild
+        cols = ((84, 126, 56), (112, 140, 62), (96, 116, 52)) if green else \
+            ((176, 152, 96), (158, 132, 84), (192, 172, 120))
+        for _ in range(rng.randint(2, 4) if swamp else rng.randint(4, 7)):
+            sx, sy = p(x + rng.uniform(0.12, 0.88), y + rng.uniform(0.12, 0.88))
+            sx, sy = int(sx), int(sy)
+            for k in range(rng.randint(3, 5)):
+                dx = rng.randint(-2, 2)
+                hgt = rng.randint(2, 4)
+                pygame.draw.line(s, rng.choice(cols), (sx + dx, sy), (sx + dx + rng.choice((0, 0, 1)), sy - hgt))
+                if rng.random() < 0.25:
+                    s.set_at((sx + dx, sy - hgt - 1), (112, 82, 52))     # a seed head
+        if swamp:
+            for _ in range(rng.choice((1, 2, 2, 3))):
+                sx, sy = p(x + rng.uniform(0.2, 0.8), y + rng.uniform(0.2, 0.8))
+                self.tree(s, sx, sy, 1.0, dark=True, tile=(x, y), evergreen=self.mild)
+
+    def tree(self, s, sx, sy, big=1.0, dark=False, tile=None, evergreen=None):
         if tile and self.palms and self.palm_rng.random() < self.palm_chance(*tile):
             return self.palm(s, sx, sy, big)
         rng = self.rng
         r = int(3 * big + rng.random() * 1.5)
         sx, sy = int(sx), int(sy)
         season = self.season
-        evergreen = dark or rng.random() < 0.15
+        if evergreen is None:
+            evergreen = dark or rng.random() < 0.15
         if season in ("winter", "snow") and not evergreen:
             # bare deciduous tree: trunk, a few branches, a sparse twiggy crown
             trunk, twig = (84, 62, 44), (104, 86, 70)
@@ -1959,6 +2028,8 @@ class CityRenderer:
         bare = self.dry and t in (GRASS, LU_RES, RES)
         if bare:
             c = rng.choice(DRY_C[self.dry])
+        if t == FOREST and self.auxv(x, y) >= WOOD_MARSH:
+            c = c or rng.choice(MARSH_C)
         c = c or {PARK: rng.choice(PARK_C), FOREST: rng.choice(PARK_C), LU_COM: LUCOM_C,
              LU_IND: LUIND_C, LU_RES: LURES_C, BEACH: SAND, PLAZA: PLAZA_C,
              ROAD: SIDEWALK, RAIL: GRAVEL, COM: (150, 150, 146), IND: (136, 128, 112),
@@ -3940,11 +4011,13 @@ class CityRenderer:
                         if not self.on_field(gx, gy):
                             sx, sy = self.p(gx, gy)
                             self.tree(s, sx, sy, tile=(x, y))
+                elif t == FOREST and self.auxv(x, y) >= WOOD_MARSH:
+                    self.marsh(s, x, y, self.auxv(x, y) == WOOD_SWAMP)
                 elif t == FOREST:
                     for u, v in ((0.25, 0.3), (0.7, 0.3), (0.3, 0.75), (0.75, 0.72), (0.5, 0.5)):
                         if rng.random() < 0.8:
                             sx, sy = self.p(x + u + rng.uniform(-.08, .08), y + v + rng.uniform(-.08, .08))
-                            self.tree(s, sx, sy, 1.1, dark=True, tile=(x, y))
+                            self.wood_tree(s, sx, sy, x, y)
                 elif t in (LU_RES, CEMETERY) and rng.random() < 0.25:
                     sx, sy = self.p(x + rng.uniform(0.3, 0.7), y + rng.uniform(0.3, 0.7))
                     self.tree(s, sx, sy, 0.8, tile=(x, y))
