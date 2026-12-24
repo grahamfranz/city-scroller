@@ -43,7 +43,7 @@ import pygame  # noqa: E402
 
 DATA_DIR = os.path.expanduser("~/.local/share/city-scroller/cities")
 CACHE_DIR = os.path.expanduser("~/.cache/city-scroller")
-RENDER_VERSION = 62
+RENDER_VERSION = 63
 
 TW, TH = 32, 16          # tile diamond size in base pixels
 HW, HH = TW // 2, TH // 2
@@ -776,7 +776,7 @@ class CityRenderer:
                       0.15 if low >= 15 else 0.06 if low >= 11 else 0.0)
         self.palm_rng = random.Random(self.name + "palms")
         self.dry = cl.get("dry", 0) if self.season != "snow" else 0     # 1 parched, 2 desert
-        self.emitters = []          # (gx, gy, z px, depth limit) of roof vents / chimneys
+        self.emitters = []          # (gx, gy, z px, depth limit, mapped) of roof vents / chimneys
         self.spaces = []            # parking spaces (sx, sy, gx, gy)
         self.life = {}              # what City puts on the map when it loads: cars, beach things
         self.surf = []              # (gx, gy, nx, ny) beach shoreline points facing open water
@@ -3078,7 +3078,11 @@ class CityRenderer:
         p = self.p
         kind = b["kind"]
         # remember some roof vents (grid coords + roof height) for winter steam
-        if (x, y) == b.get("center") and kind not in ("stadium", "greenhouse", "garage") and \
+        # (not where the middle of the roof is taken: a skyscraper's helipad or mast,
+        # a hospital's cross, a dome)
+        if (x, y) == b.get("center") and kind not in ("stadium", "greenhouse", "garage", "hospital",
+                                                      "church", "mosque", "temple") and \
+                not (kind == "tower" and b["levels"] >= 40) and b.get("roofmode") != "dome" and \
                 (x * 131 + y * 71) % 100 < 40 and steam_pick(x + 0.5, y + 0.5):
             self.flue(s, x + 0.5, y + 0.5, h)
         if kind == "tower":
@@ -3304,11 +3308,12 @@ class CityRenderer:
         s.fill((92, 94, 100), (sx, sy - 4, 2, 5))           # shaded side
         s.fill((150, 152, 158), (sx - 3, sy - 6, 6, 2))     # rain cap
         s.fill((60, 60, 64), (sx - 2, sy - 5, 4, 1))
-        self.emitters.append((gx, gy, int(z) + 7, int(gx) + int(gy) + 1))
+        self.emitters.append((gx, gy, int(z) + 7, int(gx) + int(gy) + 1, 0))
 
-    def chimney(self, s, gx, gy, z, height):
-        if steam_pick(gx, gy):
-            self.emitters.append((gx, gy, int(z + height) + 1, int(gx) + int(gy) + 1))
+    def chimney(self, s, gx, gy, z, height, mapped=False):
+        # a real, tall smokestack always gives off steam; the others only now and then
+        if mapped or steam_pick(gx, gy):
+            self.emitters.append((gx, gy, int(z + height) + 1, int(gx) + int(gy) + 1, int(mapped)))
         sx, sy = self.p(gx, gy, z)
         sx, sy = int(sx), int(sy)
         hh = int(height)
@@ -3497,7 +3502,8 @@ class CityRenderer:
                 pygame.draw.polygon(tmp, (200, 50, 46), [(sx - 3, sy - hh - 4), (sx + 3, sy - hh - 4),
                                                          (sx, sy - hh - 7)])
             elif kind == "chimney":
-                self.chimney(tmp, gx, gy, 0, hh)
+                # (a tall stack: rooftop chimney pots, mapped too in some cities, don't count)
+                self.chimney(tmp, gx, gy, 0, hh, mapped=hm >= 25)
                 if hm >= 45:
                     self.beacon(sx, sy - hh - 2, gx, gy)
             elif kind == "water_tower":
@@ -4049,12 +4055,13 @@ class City:
         except (OSError, ValueError):
             self.life = {}
         self.vents = []
-        for gx, gy, z, lim in vents:
+        for v in vents:
+            gx, gy, z, lim = v[:4]
             sx, sy = self.proj(gx, gy, z)
             sx, sy = int(sx), int(sy)
             # skip vents hidden behind something nearer
             if 0 <= sx < self.depth.shape[0] and 0 <= sy < self.depth.shape[1] and self.depth[sx, sy] <= lim:
-                self.vents.append((sx, sy, (sx * 7 + sy * 13) % 100 / 100.0))
+                self.vents.append((sx, sy, (sx * 7 + sy * 13) % 100 / 100.0, v[4] if len(v) > 4 else 0))
         self._lights = None
         self.windows_lit = ()
         self.tvs = []
@@ -7263,11 +7270,15 @@ class Saver:
                 for px in range(w):
                     self.put(view, bx + px, by + py, col, lim)
 
-        # winter steam from roof vents and chimneys (stateless: puffs are a function of time)
-        if self.city.season in ("winter", "snow") and self.city.vents:
+        # steam from roof vents and chimneys (stateless: puffs are a function of time):
+        # all of them in winter; the rest of the year only real smokestacks, and fainter
+        cold = self.city.season in ("winter", "snow")
+        if self.city.vents:
             puffs = steam_sprites()
             vw, vh = view.get_size()
-            for sx, sy, ph in self.city.vents:
+            for sx, sy, ph, mapped in self.city.vents:
+                if not (cold or mapped):
+                    continue
                 vx, vy = sx - ix, sy - iy
                 if not (-30 <= vx < vw + 10 and -10 <= vy < vh + 40):
                     continue
@@ -7275,6 +7286,10 @@ class Saver:
                     age = (now * 0.28 + ph + k / 4) % 1.0
                     r = 1 + int(age * 4.9)
                     a = int((1 - age) * 5.99)
+                    if not cold:                    # thin haze: quickly gone in warm air
+                        if age > 0.6:
+                            continue
+                        a = max(0, a - 4)
                     spr = puffs[r][a]
                     view.blit(spr, (int(vx + age * 9 - r), int(vy - age * 16 - r)))
 
