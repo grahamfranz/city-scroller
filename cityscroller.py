@@ -43,7 +43,7 @@ import pygame  # noqa: E402
 
 DATA_DIR = os.path.expanduser("~/.local/share/city-scroller/cities")
 CACHE_DIR = os.path.expanduser("~/.cache/city-scroller")
-RENDER_VERSION = 68
+RENDER_VERSION = 69
 
 TW, TH = 32, 16          # tile diamond size in base pixels
 HW, HH = TW // 2, TH // 2
@@ -126,6 +126,18 @@ class Proj:
 
 
 ROAD_W = {1: 0.24, 2: 0.32, 3: 0.44}
+MID_GAP = 0.07       # on two-way roads, lanes start this far from the center line (tiles),
+                     # so a car (3 px wide) doesn't sit on it
+
+
+def two_way_dividers(w, per):
+    """Offsets of the white lines between lanes going one way on a two-way road."""
+    return [MID_GAP + (w - MID_GAP) * j / per for j in range(1, per)]
+
+
+def two_way_lane_centers(w, per):
+    """Offsets of the middle of each lane going one way, curb lane first."""
+    return tuple(MID_GAP + (w - MID_GAP) * (j + 0.5) / per for j in reversed(range(per)))
 CIRC = [(math.cos(i * math.pi / 6), math.sin(i * math.pi / 6)) for i in range(12)]
 
 
@@ -1243,7 +1255,7 @@ class CityRenderer:
             out = [(-0.035, 1, 1, yellow), (0.035, 1, 1, yellow)]
         else:
             out = [(0, 0.2, 0.45, yellow if self.yellow_center else white)]
-        return out + [(sg * w * j / per, 0.2, 0.5, white) for j in range(1, per) for sg in (-1, 1)]
+        return out + [(sg * o, 0.2, 0.5, white) for o in two_way_dividers(w, per) for sg in (-1, 1)]
 
     def country(self, gx, gy):
         """Open country here: lanes without sidewalks, markings or lamps."""
@@ -1708,9 +1720,9 @@ class CityRenderer:
                 self.dashes(s, pts, 0, 0.3, 0.5, white, trim, z)
             else:
                 self.dashes(s, pts, 0, 0.2, 0.45, white, trim, z)
-        for j in range(1, per):
+        for o in two_way_dividers(w, per):
             for sgn in (-1, 1):
-                self.dashes(s, pts, sgn * w * j / per, 0.2, 0.5, white, trim, z)
+                self.dashes(s, pts, sgn * o, 0.2, 0.5, white, trim, z)
 
     def ties(self, s, pts, z=0):
         p = self.p
@@ -4425,7 +4437,7 @@ class City:
                 offs = tuple(sorted((-w + 2 * w * (j + 0.5) / k for j in range(k)), reverse=True))
             else:
                 k = min(max(1, (ln or 2) // 2), max(1, int(w / 0.2)))
-                offs = tuple(w * (j + 0.5) / k for j in reversed(range(k)))
+                offs = two_way_lane_centers(w, k)
             for pc in clip_polyline(pts, n):
                 ids = [index[(round(q[0], 2), round(q[1], 2))] for q in pc]
                 for i, j in zip(ids, ids[1:]):
@@ -5613,8 +5625,10 @@ class GraphMover:
             now = self.lanes_here()
             if now != was:                 # a road with more lanes, or fewer: pick one
                 self.li = self.rng.randrange(now) if now > was else min(self.li, now - 1)
-            # ease across into the lane (a lane change, or a wider road)
-            tgt, step = self.lane_target(), 0.35 * dt
+            # ease across into the lane: unhurried for a lane change, quickly after
+            # turning into another street (so as not to drive down the middle of it)
+            tgt = self.lane_target()
+            step = (0.35 if self.t > 0.6 else 1.2) * dt
             self.lane += max(-step, min(step, tgt - self.lane))
 
     def reenter(self):
