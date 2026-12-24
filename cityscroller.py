@@ -43,7 +43,7 @@ import pygame  # noqa: E402
 
 DATA_DIR = os.path.expanduser("~/.local/share/city-scroller/cities")
 CACHE_DIR = os.path.expanduser("~/.cache/city-scroller")
-RENDER_VERSION = 66
+RENDER_VERSION = 67
 
 TW, TH = 32, 16          # tile diamond size in base pixels
 HW, HH = TW // 2, TH // 2
@@ -3607,10 +3607,10 @@ class CityRenderer:
                                                               CEMETERY, FARM, PITCH, BEACH):
                 # a street tree: in its square of soil, edged with stone, not straight out of the paving
                 x0, y0 = int(sx), int(sy)
-                edge = (168, 166, 158)
-                soil = (206, 210, 216) if self.season == "snow" else (88, 68, 50)
+                edge = (196, 194, 186)
+                soil = (214, 218, 224) if self.season == "snow" else (58, 46, 38)
                 pygame.draw.polygon(s, edge, [(x0 - 5, y0), (x0, y0 - 3), (x0 + 5, y0), (x0, y0 + 3)])
-                pygame.draw.polygon(s, soil, [(x0 - 3, y0), (x0, y0 - 2), (x0 + 3, y0), (x0, y0 + 2)])
+                pygame.draw.polygon(s, soil, [(x0 - 4, y0), (x0, y0 - 2), (x0 + 4, y0), (x0, y0 + 2)])
             self.tree(s, sx, sy, 0.85, tile=(int(gx), int(gy)))
             return
         if kind == "fountain":
