@@ -4864,6 +4864,18 @@ def load_settings():
         return {}
 
 
+def release_memory():
+    """Hand the scratch memory of loading a city (and the last one's maps) back to
+    the system: freed memory otherwise stays with the process, and grows each city."""
+    import gc
+    gc.collect()
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except (OSError, AttributeError):
+        pass                     # (not glibc: nothing to do)
+
+
 def on_battery():
     """True when running on battery (Linux sysfs; anything unknown counts as mains)."""
     base = "/sys/class/power_supply"
@@ -5611,6 +5623,7 @@ class GraphMover:
                 self.a, self.b = q, self.adj[q][0]
                 self._from = None
                 self.t = 0
+                self.near = True        # (out of another tunnel mouth: maybe in view)
                 self.through_tunnel()
             else:
                 nxt = self.ahead()
@@ -5646,6 +5659,7 @@ class GraphMover:
                     self.a, self.b = a, self.rng.choice(ok)
                     break
         self.t, self._from, self._ab = 0, None, None
+        self.near = True                # (somewhere new: looked at again on the next check)
 
     def rounded(self, L):
         """Where we are, with bends taken as curves: (gx, gy, dx, dy) on the center line."""
@@ -6592,6 +6606,7 @@ class Saver:
         self.haze = (0, 0, 0)
         self.cam = self.rand_point()
         self.target = self.rand_point(far_from=self.cam)
+        release_memory()
 
     SEEN_FILE = os.path.join(CACHE_DIR, "shown.json")
     # the little window in the settings dialog goes through the cities on its own, so
@@ -6712,13 +6727,13 @@ class Saver:
         if getattr(self, "_wx", None) is not None:
             self.set_weather(self._wx)
             self._wx = None
-        self.tick = k = (getattr(self, "tick", 0) + 1) % 5
+        self.tick = k = (getattr(self, "tick", 0) + 1) % 10
         keep_distance(self.cars, dt)
         for i, car in enumerate(self.cars):      # cars out of sight move in fewer, bigger steps
             if getattr(car, "near", True):
                 car.update(dt)
-            elif i % 5 == k:
-                car.update(dt * 5)
+            elif i % 10 == k:
+                car.update(dt * 10)
         for m in self.trains + self.boats + self.clouds + self.flocks:
             m.update(dt)
         self.update_sky_show(dt)
@@ -7425,9 +7440,15 @@ class Saver:
 
         # cars
         lamps = []
+        # which cars are in or near the view: worked out a few times a second (with
+        # room for what moves in the meantime), not for every car every frame
+        recheck = now - getattr(self, "_near_t", -1e9) > 0.2
+        if recheck:
+            self._near_t = now
         for c in self.cars:
             if isinstance(c, GraphMover):
-                c.near = self.visible(*c.rough_pos(), 40)
+                if recheck:
+                    c.near = self.visible(*c.rough_pos(), 70)
                 if not c.near:
                     continue
             (sx, sy), (dx, dy) = c.pos()
