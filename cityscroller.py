@@ -6813,7 +6813,28 @@ class Saver:
                     if t in (PARK, FOREST, GRASS, FARM) and \
                             (x // 5 * 7 + y // 5 * 11) % 4 == 0 and rng.random() < 0.3:     # in patches
                         sx, sy = c.proj(x + rng.random(), y + rng.random())
-                        self.fireflies.append((sx, sy - rng.uniform(1, 8), rng.random() * 50, x + y + 1))
+                        self.fireflies.append((sx, sy - rng.uniform(1, 5), rng.random() * 50, x + y + 1))
+
+    def draw_fireflies(self, s, cx, cy):
+        """One screen pixel each, whatever the pixel size, with a faint glow at the
+        brightest; none under a cloud."""
+        scr = self.screen
+        W, H = scr.get_size()
+        clouds = [(cl.x, cl.y, cl.x + cl.lit.get_width(), cl.y + cl.lit.get_height()) for cl in self.clouds]
+        for x, y, k in self.ff_pts:
+            if any(x0 <= x < x1 and y0 <= y < y1 for x0, y0, x1, y1 in clouds):
+                continue
+            px, py = int((x - cx) * s), int((y - cy) * s)
+            if not (1 <= px < W - 1 and 1 <= py < H - 1):
+                continue
+            if k > 0.6 and s > 1:
+                g = int(60 * (k - 0.6) / 0.4)
+                for ox, oy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                    r0, g0, b0 = scr.get_at((px + ox, py + oy))[:3]
+                    scr.set_at((px + ox, py + oy), (min(255, r0 + g), min(255, g0 + g + g // 4), b0))
+            r0, g0, b0 = scr.get_at((px, py))[:3]
+            c = mix((70, 90, 40), (226, 255, 120), k)
+            scr.set_at((px, py), (max(r0, c[0]), max(g0, c[1]), max(b0, c[2])))
 
     def warm_now(self):
         import datetime as _dt
@@ -6975,6 +6996,7 @@ class Saver:
                         (160 + 155 * math.cos(a + q), 80 + 77 * math.sin(a + q)) for q in (-w, w)])
                 view.blit(beam, (x - 160, y - 80), special_flags=add)
                 view.fill((255, 246, 200), (x - 2, y - 1, 4, 2))
+        self.ff_pts = []
         if self.weather in (None, "cloudy"):
             for sx, sy, ph, lim in self.fireflies:
                 if not self.visible(sx, sy, 0):
@@ -6982,14 +7004,12 @@ class Saver:
                 blink = math.sin(now * 1.1 + ph * 7)
                 if blink < 0.1:
                     continue
-                x = int(sx + 5 * math.sin(now * 0.23 + ph) + 2 * math.sin(now * 0.7 + ph * 3))
-                y = int(sy + 3 * math.sin(now * 0.31 + ph * 2))
+                x = sx + 4 * math.sin(now * 0.23 + ph) + 1.5 * math.sin(now * 0.7 + ph * 3)
+                y = sy + 2.5 * math.sin(now * 0.31 + ph * 2)
                 if clear(x, y, lim):
-                    k = (blink - 0.1) / 0.9
-                    self.put(view, x, y, mix((70, 90, 40), (226, 255, 120), k), lim)
-                    if k > 0.75:
-                        for ox, oy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-                            self.put(view, x + ox, y + oy, (72, 98, 40), lim)
+                    # (drawn later, on the screen itself: a firefly is far smaller than one
+                    # map pixel, which is over half a meter across)
+                    self.ff_pts.append((x, y, (blink - 0.1) / 0.9))
 
     def update_sky_show(self, dt):
         now = time.monotonic()
@@ -7655,6 +7675,8 @@ class Saver:
         pygame.transform.scale(view, (view.get_width() * s, view.get_height() * s),
                                self.buf.subsurface((0, 0, view.get_width() * s, view.get_height() * s)))
         self.screen.blit(self.buf, (-int(fx * s), -int(fy * s)))
+        if getattr(self, "ff_pts", None):
+            self.draw_fireflies(s, cx, cy)
         if getattr(self, "visitor", None):
             self.visitor.draw(self.screen, s, now, tint, night, [(cl.lit, cl.x - cx, cl.y - cy) for cl in self.clouds])
         if self.weather in ("rain", "storm"):
