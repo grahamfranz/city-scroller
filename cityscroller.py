@@ -5538,6 +5538,7 @@ class GraphMover:
         self.v = speed          # speed right now: less when held up behind another
         self.li = 0             # which lane, counted from the curb
         self.stuck = self.ghost = 0.0
+        self.lc_wait = 0.0      # no new lane change until this runs out
         starts = [i for i, a in enumerate(self.adj) if a]
         self.a = rng.choice(starts)
         self.b = rng.choice(self.adj[self.a])
@@ -5575,11 +5576,24 @@ class GraphMover:
             # (which also keeps the traffic spread the way place_cars put it)
             (px, py), (cx, cy) = self.nodes[prev], self.nodes[cur]
             hx, hy = cx - px, cy - py
+            # the turn just taken, if it was close behind: a second sharp turn the same
+            # way straight after makes a U-turn through the junction (on a divided road)
+            last = 0
+            if self._from and self._from[1] == prev and math.hypot(hx, hy) < 1.5:
+                qx, qy = self.nodes[self._from[0]]
+                ix, iy = px - qx, py - qy
+                cr = (ix * hy - iy * hx) / ((math.hypot(ix, iy) * math.hypot(hx, hy)) or 1)
+                last = 1 if cr > 0.75 else -1 if cr < -0.75 else 0
             w = []
             for o in fwd:
                 ox, oy = self.nodes[o][0] - cx, self.nodes[o][1] - cy
-                ahead = (hx * ox + hy * oy) / ((math.hypot(hx, hy) * math.hypot(ox, oy)) or 1)
-                w.append(self.city.traffic.get((cur, o), 0.01) * (3 if ahead > 0.7 else 1 if ahead > -0.7 else 0.1))
+                n = (math.hypot(hx, hy) * math.hypot(ox, oy)) or 1
+                ahead = (hx * ox + hy * oy) / n
+                f = 3 if ahead > 0.7 else 1 if ahead > -0.7 else 0.01
+                cr = (hx * oy - hy * ox) / n
+                if last and cr * last > 0.75:
+                    f *= 0.02
+                w.append(self.city.traffic.get((cur, o), 0.01) * f)
             return self.rng.choices(fwd, w)[0]
         if len(fwd) > 1 and self.rng.random() < 0.7:
             (px, py), (cx, cy) = self.nodes[prev], self.nodes[cur]
@@ -5609,12 +5623,19 @@ class GraphMover:
             return self.lane
         return offs[min(self.li, len(offs) - 1)] * self.side
 
+    def lane_on(self, edge):
+        """The lane of that street nearest where we are now (as we turn into it)."""
+        offs = self.city.edge_lanes.get(edge)
+        if not offs or len(offs) == 1:
+            return 0
+        return min(range(len(offs)), key=lambda j: abs(offs[j] * self.side - self.lane))
+
     def lanes_here(self):
         return len(self.city.edge_lanes.get((self.a, self.b), (0,)))
 
     def update(self, dt):
         road = self.net_kind == "road"
-        was = self.lanes_here() if road else 0
+        edge = (self.a, self.b)
         self.t += dt * (self.v if road else self.speed)
         L = self.seg_len()
         while self.t >= L:
@@ -5637,6 +5658,9 @@ class GraphMover:
                 self._from = None
                 self.t = 0
                 self.near = True        # (out of another tunnel mouth: maybe in view)
+                if self.net_kind == "road":
+                    self.li = min(self.li, self.lanes_here() - 1)
+                    self.lane = self.lane_target()
                 self.through_tunnel()
             else:
                 nxt = self.ahead()
@@ -5648,13 +5672,17 @@ class GraphMover:
                 self.a, self.b = self.b, nxt
             L = self.seg_len()
         if road:
-            now = self.lanes_here()
-            if now != was:                 # a road with more lanes, or fewer: pick one
-                self.li = self.rng.randrange(now) if now > was else min(self.li, now - 1)
-            # ease across into the lane: unhurried for a lane change, quickly after
-            # turning into another street (so as not to drive down the middle of it)
+            if (self.a, self.b) != edge:
+                # into another street: the lane nearest where we already are, so a car
+                # carries on in line instead of cutting across to some other lane
+                self.li = self.lane_on((self.a, self.b))
+            if self.lc_wait > 0:
+                self.lc_wait -= dt
+            # ease across into the lane, at a pace tied to how fast we're going (a slow
+            # car edges over, it doesn't slide sideways): a lane change takes a few car
+            # lengths, settling in after a turn is quicker
             tgt = self.lane_target()
-            step = (0.35 if self.t > 0.6 else 1.2) * dt
+            step = (0.3 if self.t > 0.6 else 0.9) * dt * max(self.v, 0.15)
             self.lane += max(-step, min(step, tgt - self.lane))
 
     def reenter(self):
@@ -5673,6 +5701,10 @@ class GraphMover:
                     break
         self.t, self._from, self._ab = 0, None, None
         self.near = True                # (somewhere new: looked at again on the next check)
+        if self.net_kind == "road":     # (in its lane from the start, not sliding over)
+            offs = self.city.edge_lanes.get((self.a, self.b))
+            self.li = self.rng.randrange(len(offs)) if offs else 0
+            self.lane = self.lane_target()
 
     def rounded(self, L):
         """Where we are, with bends taken as curves: (gx, gy, dx, dy) on the center line."""
@@ -5806,6 +5838,10 @@ GAP = 0.34        # tiles between cars in a queue, front to front
 GAP_MIN = 0.18    # closer than this and the one behind drops back
 
 
+def L_left(car):
+    return car.seg_len() - car.t
+
+
 def keep_distance(cars, dt):
     """Cars in sight slow down behind slower ones in the same lane, or pull out
     into a free lane beside, instead of driving through them."""
@@ -5839,19 +5875,20 @@ def keep_distance(cars, dt):
             if L - car.t < GAP + 1.0:
                 c = car.ahead()
                 if c is not None and c != a:
-                    n2 = len(lanes_of.get((b, c), (0,)))
-                    q2 = queues.get((b, c, min(car.li, n2 - 1)))
+                    q2 = queues.get((b, c, car.lane_on((b, c))))
                     if q2:
                         lead, gap = q2[0], L - car.t + q2[0].t
         want = car.speed
         if gap is not None and gap < GAP + (car.speed - lead.v) / 2.5:
             # held up: a free lane beside, if there is one
             n = len(lanes_of.get((a, b), (0,)))
-            if n > 1 and lead.v < car.speed * 0.85 and abs(car.lane - car.lane_target()) < 0.02:
+            if n > 1 and lead.v < car.speed * 0.85 and car.lc_wait <= 0 and car.v > 0.2 and \
+                    L_left(car) > 0.8 and abs(car.lane - car.lane_target()) < 0.02:
                 for side in (li + 1, li - 1):
                     if 0 <= side < n and not any(abs(o.t - car.t) < GAP * 1.6
                                                  for o in queues.get((a, b, side), ())):
                         car.li = side
+                        car.lc_wait = 4.0       # (and then stay put: no weaving back)
                         queues.setdefault((a, b, side), []).append(car)
                         break
             if car.li == li:
