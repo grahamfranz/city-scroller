@@ -43,7 +43,7 @@ import pygame  # noqa: E402
 
 DATA_DIR = os.path.expanduser("~/.local/share/city-scroller/cities")
 CACHE_DIR = os.path.expanduser("~/.cache/city-scroller")
-RENDER_VERSION = 70
+RENDER_VERSION = 71
 
 TW, TH = 32, 16          # tile diamond size in base pixels
 HW, HH = TW // 2, TH // 2
@@ -3098,8 +3098,8 @@ class CityRenderer:
                 self.quad(s, inner, shade(top_c, 1.15))
             self.roof_details(s, x, y, b, h, top_c, wall)
 
-        for face, t, w in self.arches().get((x, y), ()):
-            self.arch(s, x, y, face, t, w, h)
+        for face, t, w, rail in self.arches().get((x, y), ()):
+            self.arch(s, x, y, face, t, w, h, rail)
         if kind == "church" and (x, y) == b["first"] and b.get("spire", True):
             self.spire(s, x + 0.5, y + 0.5, h, b)
         if kind == "mosque" and (x, y) == b["first"] and b["size"] > 1:
@@ -3125,8 +3125,9 @@ class CityRenderer:
         cov = {tuple(c) for c in self.data.get("covered", ())}
         if not cov:
             return self._arches
-        for rc, pts in self.road_lines:
-            w = ROAD_W.get(rc, 0.3)
+        lines = [(ROAD_W.get(rc, 0.3), pts, False) for rc, pts in self.road_lines] + \
+            [(0.2, pts, True) for pts in self.rail_lines]          # (and tracks going in under a station)
+        for w, pts, rail in lines:
             for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
                 for axis in (0, 1):                     # crossing a line x = k, or y = k
                     a0, a1 = (x0, x1) if axis == 0 else (y0, y1)
@@ -3140,11 +3141,12 @@ class CityRenderer:
                         tile = (k - 1, int(other)) if axis == 0 else (int(other), k - 1)
                         out = (k, int(other)) if axis == 0 else (int(other), k)
                         if tile in cov and self.tile(*tile) in BUILDING and self.tile(*out) not in BUILDING:
-                            self._arches.setdefault(tile, []).append((axis, other - int(other), w))
+                            self._arches.setdefault(tile, []).append((axis, other - int(other), w, rail))
         return self._arches
 
-    def arch(self, s, x, y, face, t, w, h):
-        """A dark opening at street level in a wall, where the street goes in under."""
+    def arch(self, s, x, y, face, t, w, h, rail=False):
+        """A dark opening at street level in a wall, where the street (or the
+        railway) goes in under."""
         p = self.p
         top = min(h - 2, 13)
         if top < 6:
@@ -3155,7 +3157,8 @@ class CityRenderer:
         else:
             q = lambda v, z: p(x + v, y + 1, z)
         pygame.draw.polygon(s, (26, 26, 30), [q(a, 0), q(b, 0), q(b, top), q(a, top)])
-        pygame.draw.polygon(s, (44, 44, 50), [q(a, 0), q(b, 0), q(b, 3), q(a, 3)])     # the road going in
+        pygame.draw.polygon(s, (52, 44, 38) if rail else (44, 44, 50),
+                            [q(a, 0), q(b, 0), q(b, 3), q(a, 3)])                       # the road or tracks going in
         pygame.draw.line(s, (150, 146, 138), q(a, top + 1), q(b, top + 1))            # lintel
 
     def neon_sign(self, s, x, y, b, face, h, rng):
