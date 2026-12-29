@@ -43,7 +43,7 @@ import pygame  # noqa: E402
 
 DATA_DIR = os.path.expanduser("~/.local/share/city-scroller/cities")
 CACHE_DIR = os.path.expanduser("~/.cache/city-scroller")
-RENDER_VERSION = 71
+RENDER_VERSION = 72
 
 TW, TH = 32, 16          # tile diamond size in base pixels
 HW, HH = TW // 2, TH // 2
@@ -2165,16 +2165,39 @@ class CityRenderer:
         elif t == POOL:
             self.pool(s, x, y)
         elif t == CEMETERY:
-            for i in range(4):
-                for j in range(4):
-                    if rng.random() < 0.8:
-                        sx, sy = p(x + 0.15 + i * 0.23, y + 0.15 + j * 0.23)
-                        s.fill((176, 176, 170), (int(sx), int(sy) - 2, 1, 2))
-                        s.set_at((int(sx) + 1, int(sy) - 1), (110, 110, 106))
+            self.graves(s, x, y)
         elif t == CONSTRUCTION:
             self.speckle(s, x, y, 0, [(120, 92, 62), (170, 140, 100)], 8)
             if rng.random() < 0.3:
                 self.line(s, (110, 84, 56), (x + 0.2, y + 0.3), (x + 0.8, y + 0.3))
+
+    def graves(self, s, x, y):
+        """A churchyard or cemetery: tidy rows of headstones (pale stone, dark
+        granite, now and then a cross) each with its shadow, inside a clipped hedge."""
+        p, rng = self.p, self.rng
+        for v in (0.22, 0.5, 0.78):
+            for k in range(5):
+                if rng.random() < 0.15:
+                    continue                                    # a gap in the row
+                sx, sy = p(x + 0.12 + k * 0.19, y + v)
+                sx, sy = int(sx), int(sy)
+                s.set_at((sx + 2, sy), (52, 84, 44))             # shadow on the grass
+                r = rng.random()
+                if r < 0.12:                                    # a cross
+                    s.fill((214, 212, 204), (sx + 1, sy - 4, 1, 5))
+                    s.fill((214, 212, 204), (sx, sy - 3, 3, 1))
+                    continue
+                face, side = ((62, 62, 68), (40, 40, 46)) if r < 0.32 else ((196, 194, 186), (138, 136, 130))
+                s.fill(face, (sx, sy - 3, 1, 3))
+                s.fill(side, (sx + 1, sy - 3, 1, 3))
+                s.set_at((sx, sy - 4), mix(face, (255, 255, 255), 0.25))
+        # a low hedge where the cemetery ends
+        hedge, top = (30, 62, 34), (60, 104, 54)
+        for (dx, dy), (a, b) in (((1, 0), ((x + 1, y), (x + 1, y + 1))), ((-1, 0), ((x, y), (x, y + 1))),
+                                 ((0, 1), ((x, y + 1), (x + 1, y + 1))), ((0, -1), ((x, y), (x + 1, y)))):
+            if self.tile(x + dx, y + dy) not in (CEMETERY, None):
+                for z in (0, 1, 2, 3):
+                    self.line(s, top if z == 3 else hedge, a, b, z)
 
     def map_edge(self, s, x, y, z, c):
         p = self.p
@@ -4132,7 +4155,11 @@ class CityRenderer:
                         if rng.random() < 0.8:
                             sx, sy = self.p(x + u + rng.uniform(-.08, .08), y + v + rng.uniform(-.08, .08))
                             self.wood_tree(s, sx, sy, x, y)
-                elif t in (LU_RES, CEMETERY) and rng.random() < 0.25:
+                elif t == CEMETERY and (x + 2 * y) % 3 == 0 and rng.random() < 0.6:
+                    # dark clipped evergreens along the rows, green in every season
+                    sx, sy = self.p(x + 0.02, y + 0.36 + 0.28 * (x % 2))
+                    self.conifer(s, sx, sy, 0.9)
+                elif t == LU_RES and rng.random() < 0.25:
                     sx, sy = self.p(x + rng.uniform(0.3, 0.7), y + rng.uniform(0.3, 0.7))
                     self.tree(s, sx, sy, 0.8, tile=(x, y))
                 for o in per_tile.get((x, y), ()):
